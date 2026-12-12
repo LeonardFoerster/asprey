@@ -308,7 +308,7 @@ fn main() -> anyhow::Result<()> {
                     },
                 };
                 if decision.component_hit {
-                    record_component_match(&mut observation, emit_mode);
+                    record_component_match(&mut observation);
                 }
                 let blocked = match enforcement_action(decision.action) {
                     Some(EnforceAction::Terminate) => {

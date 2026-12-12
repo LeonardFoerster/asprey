@@ -114,18 +114,15 @@ pub fn interpret(
 }
 
 /// A component rule matched. The alert is `sensitive_path` at high severity
-/// for `deny`, `kill`, and `log`, and the event is not noise.
-pub fn record_component_match(observation: &mut Observation, mode: EmitMode) {
+/// for `deny`, `kill`, and `log`, and the event is not noise, so every emit
+/// mode writes it.
+pub fn record_component_match(observation: &mut Observation) {
     if !observation.alerts.contains(&ALERT_SENSITIVE_PATH) {
         observation.alerts.push(ALERT_SENSITIVE_PATH);
     }
     observation.severity = Some(Severity::High);
     observation.interest = INTEREST_HIGH;
-    observation.emit = match mode {
-        EmitMode::All => true,
-        EmitMode::AlertsOnly => !observation.alerts.is_empty(),
-        EmitMode::Default => observation.interest != INTEREST_NOISE,
-    };
+    observation.emit = true;
 }
 
 pub fn to_json_line(event: &Event, observation: &Observation) -> String {

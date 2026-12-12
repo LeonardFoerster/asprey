@@ -171,7 +171,7 @@ mod tests {
             },
         };
         if decision.component_hit {
-            record_component_match(observation, EmitMode::Default);
+            record_component_match(observation);
         }
         enforcement_action(decision.action)
     }
@@ -246,7 +246,7 @@ mod tests {
         let decision = resolve_decision(&boot.target, &rules, builtin_sensitive, true);
         assert!(decision.component_hit);
         assert_eq!(decision.action, Some(RuleAction::Deny));
-        record_component_match(&mut boot, EmitMode::AlertsOnly);
+        record_component_match(&mut boot);
         assert!(boot.alerts.contains(&ALERT_SENSITIVE_PATH));
         assert_eq!(boot.severity, Some(Severity::High));
         assert!(boot.emit);
