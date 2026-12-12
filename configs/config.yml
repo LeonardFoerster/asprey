@@ -2,3 +2,22 @@ auto: true
 alerts_only: true
 enforce: true
 log_file: /var/log/asprey/events.json
+rules:
+  - path: .ssh
+    action: deny
+  - path: .aws
+    action: deny
+  - path: .gnupg
+    action: deny
+  - path: .netrc
+    action: deny
+  - path: .kube
+    action: deny
+  - path: .docker
+    action: deny
+  - path: .azure
+    action: deny
+  - path: .password-store
+    action: deny
+  - path: .secrets
+    action: deny

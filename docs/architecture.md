@@ -21,18 +21,19 @@ Asprey is a Cargo workspace. The daemon (`asprey`) loads an embedded eBPF object
         |
         +--> optional status line on /dev/tty (--status)
         |
-        +--> optional SIGKILL (--enforce, sensitive_path only)
+        +--> optional EPERM from the deny hooks (DENY_COMP)
+        +--> optional SIGKILL (kill rule, or enforce on a built-in sensitive path)
 ```
 
-Detections, tree updates, and counters go to stderr. JSON goes to stdout, or to `--log-file`. `--status` draws one row on the controlling terminal from the same observation. It is off unless set. `--enforce` is also off unless set. It sends `SIGKILL` from userspace after a `sensitive_path` hit. The probes do not gain a deny path.
+Detections, tree updates, and counters go to stderr. JSON goes to stdout, or to `--log-file`. `--status` draws one row on the controlling terminal from the same observation. It is off unless set. A boot-file `deny` rule returns `EPERM` from an LSM hook. A `kill` rule, and a built-in sensitive path while `enforce` is on, send `SIGKILL` from userspace after the ring is read. `kill` and `log` do not fail the syscall.
 
 ## Crates
 
 | Crate | Role |
 | --- | --- |
-| `asprey-ebpf` | `no_std` tracepoints. Not a default workspace member. Both this package and the daemon declare a binary named `asprey`. The host binary is the `asprey` package. |
+| `asprey-ebpf` | `no_std` tracepoints, plus three LSM programs when a rule is `deny`. Not a default workspace member. Both this package and the daemon declare a binary named `asprey`. The host binary is the `asprey` package. |
 | `asprey-common` | `no_std` POD records shared by the probes and the daemon. `Pod` for Aya exists only behind the `user` feature, which the daemon turns on. |
-| `asprey-core` | Policy, process tree, `/proc` discovery, decode, tracefs check, status text. No `aya`, so `cargo test -p asprey-core` does not need `CAP_BPF`. Modules are private. The crate root re-exports what the daemon calls. |
+| `asprey-core` | Policy, component rules, process tree, `/proc` discovery, decode, tracefs check, deny BTF check, status text. No `aya`, so `cargo test -p asprey-core` does not need `CAP_BPF`. Modules are private. The crate root re-exports what the daemon calls. |
 | `asprey` | CLI, load, ring loop, JSON, stderr, and the optional tty status line. `build.rs` calls `aya_build::build_ebpf` and the object is embedded from `$OUT_DIR/asprey`. |
 
 ## Kernel and userspace
@@ -63,20 +64,40 @@ The ring write increments per-CPU `emitted` on success and `dropped` on failure.
 
 The object license section is the 13-byte string `Dual MIT/GPL`.
 
+### Deny hooks
+
+Three BPF LSM programs share `TRACKED` with the tracepoints. They attach only when at least one boot-file rule has action `deny`. Program names stay inside the 15-character limit.
+
+| Program | Hook | On a hit |
+| --- | --- | --- |
+| `lsm_file_open` | `file_open` | Walk the opened file's dentry. |
+| `lsm_bprm_check` | `bprm_check_security` | Walk `linux_binprm.file`. |
+| `lsm_sk_connect` | `socket_connect` | Split a non-abstract `AF_UNIX` path. Other families return 0. |
+
+A previous non-zero LSM return is passed through, so this program does not undo another denial. The hook then looks up the current thread the same way as a syscall probe. A miss returns 0 and does not walk a dentry or read a sockaddr. After a hit the program reads kernel memory with `bpf_probe_read_kernel`. It does not copy user memory, write the ring, allocate, log, or signal. If any component is in `DENY_COMP`, it returns `-EPERM` (`-1`). Otherwise it returns 0.
+
+The open and exec walks follow `d_parent` at most 40 names and stop when `dentry == d_parent`. A name longer than 31 bytes is not a key. Reaching the bound without a match allows the call. A failed pointer read allows the call. The connect hook does not walk dentries. `bpf_d_path` is not used. The bound, and a bind mount whose chain omits the component, are part of the match.
+
+`DENY_COMP` is a hash map. The key is `[u8; 32]`, the component text plus a trailing NUL. The value is `u8` `1`. `max_entries` is `MAX_DENY_COMPONENTS` (64). Only `deny` components are inserted. `kill` and `log` stay out of the map. Userspace fills it after load and before the first `/proc` scan. A flag run leaves the map empty and does not call `Lsm::load`.
+
+The programs live in the same object as the tracepoints. `Ebpf::load` does not verify a program until that program's `load` is called, so a flag run does not need `bpf` in the LSM list. If the object's own BTF cannot be loaded into the kernel, an object that contains an LSM section fails that load for every run, including one that never attaches the hooks. The object is not split.
+
+Before that load, when a deny rule is present, the daemon reads `/sys/kernel/security/lsm` and requires a whole entry `bpf`. It also reads `/sys/kernel/btf/vmlinux` and refuses when `file.f_path` (64), `path.dentry` (8), `dentry.d_parent` (24), `dentry.d_name` (32), `qstr.name` (8), or `linux_binprm.file` (88) disagree. Those offsets are not CO-RE. `f_path` and `d_name` sit in anonymous unions. A failed LSM load or attach names the program and drops the object. There is no fallback to `kill`. A failed `DENY_COMP` insert names the component and returns before the scan.
+
 ### What userspace does
 
 Startup order in `asprey/src/main.rs`:
 
 1. Parse the CLI. With no `--pid`, `--name`, `--cgroup`, or `--auto`, read `/etc/asprey/config.yml` and refuse to attach if it is missing, unreadable, or invalid. A selector flag ignores that file. Then reject `--pid 0`, an empty `--name` or `--cgroup`, and an empty selector. `--auto`, from the flag or the file, fills the selector from the catalog. This happens before the logger.
 2. If `--status`, open `/dev/tty`. Failure returns `open /dev/tty: …; --status needs a controlling terminal`. Nothing is loaded. The logger then clears that row before each stderr record when stderr is the same file. Without `--status`, `env_logger` on stderr. Default filter `info`. `RUST_LOG` overrides the filter. `RUST_LOG_STYLE` selects the color of stderr records only.
-3. Load `--policy` when that flag is set. Otherwise use a `policy` section from the boot file, or `Policy::builtin()` when the section is omitted. A selector-flag run never reads the boot file, so it is `--policy` or `Policy::builtin()`. With `--status`, log `status tty idle_ms=… hold_ms=… refresh_ms=…` using the values after the floors in [usage.md](usage.md). Then log `enforce=off` or `enforce=terminate class=sensitive_path`. With `--auto`, log `auto agents=…`. Then log `agent installed id=… path=…` for each catalog binary on `PATH` or `$HOME/.local/bin`. A symlink contributes one `read_link` leaf and is not canonicalized. The same id is logged once. An install is not inserted as a root. This is before the tracefs check.
+3. Load `--policy` when that flag is set. Otherwise use a `policy` section from the boot file, or `Policy::builtin()` when the section is omitted. A selector-flag run never reads the boot file, so it is `--policy` or `Policy::builtin()`. A boot-file run then clears `sensitive_components`, so the file's `rules` are the only component source. The policy log is written after that clear, which is why `components=` is 0 on a boot-file run. With `--status`, log `status tty idle_ms=… hold_ms=… refresh_ms=…` using the values after the floors in [usage.md](usage.md). Then log `enforce=off` or `enforce=terminate class=sensitive_path`. When `rules` is non-empty, log `rule path=… action=…` once per rule. With `--auto`, log `auto agents=…`. Then log `agent installed id=… path=…` for each catalog binary on `PATH` or `$HOME/.local/bin`. A symlink contributes one `read_link` leaf and is not canonicalized. The same id is logged once. An install is not inserted as a root. This is before the tracefs check.
 4. Read the tracefs format files. Refuse to attach on mismatch. Nothing is loaded yet.
-5. Raise `RLIMIT_MEMLOCK` to infinity. Failure is a debug log and does not stop startup.
-6. Load the object and attach every probe. A failure returns before the daemon stays attached. Earlier links from this process are dropped with the object. The object-load error names capabilities and `/sys/kernel/btf/vmlinux`. It does not name a probe. A probe load or attach error names that probe.
+5. `load` starts here. When a rule is `deny`, the LSM list check and the BTF member check run first and return before the object is loaded. Then raise `RLIMIT_MEMLOCK` to infinity. Failure of that call is a debug log and does not stop startup.
+6. Load the object and attach every tracepoint. When a rule is `deny`, the three LSM programs are loaded and attached after the tracepoints. A failure returns before the daemon stays attached. Earlier links from this process are dropped with the object. The object-load error names capabilities and `/sys/kernel/btf/vmlinux`. It does not name a probe. A probe load or attach error names that probe. `DENY_COMP` is filled with the deny components before the JSON writer is opened and before the `/proc` scan. A failed insert names the component and returns. The map handle is taken on every run so the file descriptor stays alive. A run with no `deny` rule leaves it empty.
 7. Open the JSON writer. `log_file` from the boot file, or `--log-file`, is created and appended. Otherwise stdout. This happens after attach, so a failure to open the file drops the probes and does not print `detaching`. Each JSON line clears and redraws the status row when stdout is the same file as `/dev/tty`. That test follows stdout, not the log file: `--log-file` keeps the JSON text off the terminal, and the row is still cleared and drawn again when stdout is the terminal.
 8. Install a `ctrlc` handler. The crate is built without the `termination` feature, so the handler is SIGINT only.
 9. Scan `/proc` and fill `TRACKED`. Each new key logs `tree track` before `attached; watching for agent activity`. If nothing matched, `no process matched the selector yet; rescanning` is logged after that line. The first status paint is after both, so a quiet agent starts at `IDLE`.
-10. Drain the ring, interpret events, maybe terminate, update the status tracker, rescan, and print counters until the flag clears or the log pipe breaks. A phase change, a new alert reason, or a new blocked reason redraws on that event. During a burst, other detail changes redraw at most every `--status-ms`, then once more when the ring drains. When the ring is empty, each poll checks the idle and hold deadlines.
+10. Drain the ring, interpret events, apply a `deny` log or a `kill`, update the status tracker, rescan, and print counters until the flag clears or the log pipe breaks. A phase change, a new alert reason, or a new blocked reason redraws on that event. During a burst, other detail changes redraw at most every `--status-ms`, then once more when the ring drains. When the ring is empty, each poll checks the idle and hold deadlines.
 11. On that clean return, end the status row with a newline if it is showing, print counters once more, log `detaching`, and drop the probe links. An error return after the row is showing also ends the row, and still skips the summary.
 
 There is no pidfile and no exclusive lock. Two daemons each attach their own programs.
@@ -97,6 +118,14 @@ All types in `asprey-common` are `repr(C)`, have no pointers, and have no paddin
 | `KIND_*` | `fork` 1, `exec` 2, `exit` 3, `open` 4, `connect` 5. Anything else is the name `other` |
 | `FORK_CHILD_PID_OFF` | 20, size 4. Not CO-RE |
 | `SYSCALL_ARGS_OFF` | 16. First per-syscall argument. `filename` is at 24, `flags` at 32. Six slots span 48 bytes. |
+| `DENY_KEY_LEN` | 32. Component text plus a trailing NUL, so the text is at most 31 bytes |
+| `MAX_DENY_COMPONENTS` | 64. Asserted. The shipped file uses nine |
+| `FILE_F_PATH_OFF` | 64. Not CO-RE. Anonymous union that holds `f_path` |
+| `PATH_DENTRY_OFF` | 8 |
+| `DENTRY_PARENT_OFF` | 24 |
+| `DENTRY_NAME_OFF` | 32. Anonymous union that holds `d_name` |
+| `QSTR_NAME_OFF` | 8 |
+| `BINPRM_FILE_OFF` | 88 |
 
 `Event` fields are `ts_ns`, `pid`, `tid`, `ppid`, `root_pid`, `uid`, `kind`, `flags`, `aux`, `comm[16]`, `target[200]`.
 
@@ -136,8 +165,8 @@ Syscall probes match the current tid first, then the tgid. A thread that was alr
 3. A hit writes one `Event` into a 256 KiB per-CPU ring, or increments `dropped` if the write fails.
 4. The daemon takes one ring record. A record shorter than 256 bytes increments `events_malformed`, logs `dropped a short ring-buffer record (N bytes)` at warn, and is not interpreted.
 5. `interpret` updates the tree, runs `Policy::alerts`, classifies interest, and decides whether to emit. Tree updates are logged (`tree …`) here, before any kill.
-6. If `--enforce` is set and `alerts` contains `sensitive_path`, `terminate_group` runs. See [Enforcement](#enforcement). The `enforced` line is logged here, before the detection line. `--alerts-only` does not change this step. The JSON object is not marked.
-7. With `--status`, the same observation updates `StatusTracker`, including whether step 6 killed. A phase change, a new alert reason, or a new blocked reason redraws on that event. The tracker does not write JSON and does not change `emit`.
+6. For an open, an exec, or a unix connect whose path after `unix:` is non-empty, `resolve_decision` picks `deny`, `kill`, `log`, or none. `builtin_sensitive` is whether step 5 already reported `sensitive_path`. A component-rule hit then adds that alert at high severity and recomputes interest and emit. `deny` logs `denied action=deny errno=EPERM` and does not call `terminate_group`. `kill` runs `terminate_group`. See [Enforcement](#enforcement). That stderr line is logged here, before the detection line. `--alerts-only` does not change this step. The JSON object is not marked.
+7. With `--status`, the same observation updates `StatusTracker`, including whether step 6 set `blocked`. A `deny` and a successful kill both do. A phase change, a new alert reason, or a new blocked reason redraws on that event. The tracker does not write JSON and does not change `emit`.
 8. A non-empty `alerts` list produces a stderr `detection` line.
 9. An emitted event is one JSON object per line. See [usage.md](usage.md) for the fields.
 
@@ -147,11 +176,13 @@ Before any program is loaded, the daemon reads `events/sched/sched_process_fork/
 
 ## Enforcement
 
-`--enforce` is off unless set. It adds no probe, no map, and no JSON field. The probes stay `sys_enter` tracepoints, so a hit does not fail the syscall. The ring is read later, and the open, exec, or connect has usually already finished. The process can be killed. The syscall is not undone.
+`deny`, `kill`, and `log` are the component actions. `deny` is the LSM path in [Deny hooks](#deny-hooks). It adds no JSON field. `kill` and `log` add no probe. The tracepoints stay `sys_enter`, so those two actions do not fail the syscall. The ring is read later, and the open, exec, or connect has usually already finished.
 
-`enforcement_action` returns terminate only when `alerts` contains `sensitive_path`. That is a sensitive open, a sensitive exec (including one that also has `unexpected_exec`), or a unix connect whose path is sensitive. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations. `--policy` replaces the lists that classification uses. `--alerts-only` does not turn the kill off.
+`resolve_action` is the one walk. On a boot-file run the component list in `Policy` is empty, and `rules` is the source. On a flag run the built-in or `--policy` components remain, and there are no rules, so `deny` is unavailable. A built-in `sensitive_path` is `kill` only when `enforce` is on. A component `kill` does not consult that flag. `enforcement_action` returns terminate only when the resolved action is `kill`. A `sensitive_path` alert alone is not enough, because `log` and `deny` also report that code. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations. `--alerts-only` does not turn `deny` or `kill` off.
 
-`terminate_group` reads the `TRACKED` starttime for the event's thread-group id (`pid`, not `tid`) and calls `enforce_gate`. On success it calls `kill(pid, SIGKILL)`, logs `enforced action=kill signal=KILL` at warn, increments `events_enforced`, and marks the status sample `BLOCKED`. A skip or a failed `kill` logs `enforced fallback=alert-only` and leaves the sample unblocked, so that high-severity event stays `ALERT`. The detection line and the JSON object are still written afterward. The JSON object has no enforcement field. One failed kill does not clear the flag.
+`deny` logs `denied action=deny errno=EPERM` at warn, does not increment `events_enforced`, and marks the status sample `BLOCKED`. The process is not signaled.
+
+`terminate_group` reads the `TRACKED` starttime for the event's thread-group id (`pid`, not `tid`) and calls `enforce_gate`. On success it calls `kill(pid, SIGKILL)`, logs `enforced action=kill signal=KILL` at warn, increments `events_enforced`, and marks the status sample `BLOCKED`. A skip or a failed `kill` logs `enforced fallback=alert-only` and leaves the sample unblocked, so that high-severity event stays `ALERT`. The detection line and the JSON object are still written afterward. The JSON object has no enforcement field. One failed kill does not clear the flag. `events_enforced` counts successful `SIGKILL` only.
 
 The gate refuses pid 0, pid 1, and the daemon's own pid. When the stored starttime is non-zero it also refuses a missing `/proc/<pid>/stat` and a starttime that does not match that file. Starttime 0, or a missing `TRACKED` key, skips those two checks and the daemon still calls `kill`. A dead pid then fails in `kill` and is logged as a fallback. The reason strings, the status wording, and the manual check are in [usage.md](usage.md#enforcement).
 
@@ -161,10 +192,10 @@ The status source is `StatusTracker` in `asprey-core`. It does not load eBPF and
 
 Derivation, for one decoded ring record:
 
-1. `interpret` updates the process tree and calls `Policy::alerts`. The observation carries `severity` (`max_severity`), the alert codes, `interest`, `access`, `target`, and `comm`. The tracker does not call the policy again.
+1. `interpret` updates the process tree and calls `Policy::alerts`. A component-rule hit then adds `sensitive_path` before the tracker runs. The observation carries `severity` (`max_severity`), the alert codes, `interest`, `access`, `target`, and `comm`. The tracker does not call the policy again.
 2. The daemon passes those fields in, plus `noise` when `interest` is `noise`. A short or malformed record is not passed.
-3. A successful `--enforce` kill starts `BLOCKED` for `--status-hold-ms`. The detail is `blocked access to`, `blocked exec of`, `blocked connect to`, or `blocked sensitive path` when the target is empty. That hold outranks `ALERT`. The same event does not also start `ALERT`. Another successful kill replaces the blocked text and restarts the hold. A later alert that was not a kill does not replace it until the block hold ends. The hold and the idle window both use a strict less-than, so the phase has already changed at exactly that many milliseconds.
-4. Otherwise, high severity starts `ALERT` and stores a reason: `accessed` or `executed` for `sensitive_path`, `connected to` for a sensitive unix path or `metadata_endpoint`. The hold is `--status-hold-ms` from that event. A later high-severity event that was not a successful kill replaces the reason and restarts the hold.
+3. `blocked: true` starts `BLOCKED` for `--status-hold-ms`. The daemon sets that for a `deny` and for a `kill` that sent the signal. The detail is `blocked access to`, `blocked exec of`, `blocked connect to`, or `blocked sensitive path` when the target is empty. That hold outranks `ALERT`. The same event does not also start `ALERT`. Another blocked sample replaces the blocked text and restarts the hold. A later alert that is not blocked does not replace it until the block hold ends. The hold and the idle window both use a strict less-than, so the phase has already changed at exactly that many milliseconds.
+4. Otherwise, high severity starts `ALERT` and stores a reason: `accessed` or `executed` for `sensitive_path`, `connected to` for a sensitive unix path or `metadata_endpoint`. A `log` action stays on this path. The hold is `--status-hold-ms` from that event. A later high-severity event that is not blocked replaces the reason and restarts the hold.
 5. Any other attributed event, including medium severity, is `WATCHING` until `--status-idle-ms` passes with no events. Noise refreshes that deadline and leaves the previous detail in place.
 6. Otherwise the sample is `IDLE` with `no recent activity`.
 
@@ -181,12 +212,12 @@ Derivation, for one decoded ring record:
 - **`--policy` replaces the built-in lists.** It does not merge. Missing keys load as empty lists. Unknown keys are rejected. `policies/default.json` is the checked-in mirror of `Policy::builtin()`, not a file the daemon opens on its own.
 - **Global tracepoints, not a cgroup program.** The agent is selected from userspace after the probes are already attached. Moving open and connect onto a cgroup once the agent is known is a later design. This prototype does not do it.
 - **`asprey-core` has no eBPF dependency.** The fast test does not need root. The live check is `sudo ./scripts/smoke.sh` after a release build.
-- **The status line is opt-in and not a second event schema.** It reads the observation the daemon already built. `StatusTracker::sample` is the reusable source. The tty row is one consumer. It does not add a ring, a socket, a status file, or an HTTP server. The default is off, so stdout JSON and stderr logs stay as they were. High severity is held on the row so the reason stays readable. Medium severity stays `WATCHING`. A successful kill is `BLOCKED` and outranks `ALERT`.
-- **Enforcement is a userspace signal, not a kernel deny.** See [Enforcement](#enforcement). The rule strings stay in `Policy`. The flag is off by default. There is no LSM program and no `EPERM` return from a probe.
+- **The status line is opt-in and not a second event schema.** It reads the observation the daemon already built. `StatusTracker::sample` is the reusable source. The tty row is one consumer. It does not add a ring, a socket, a status file, or an HTTP server. The default is off, so stdout JSON and stderr logs stay as they were. High severity is held on the row so the reason stays readable. Medium severity stays `WATCHING`. A `deny` and a successful kill are `BLOCKED` and outrank `ALERT`.
+- **`deny` is a kernel component match. `kill` and `log` stay in userspace.** See [Enforcement](#enforcement). `DENY_COMP` holds only `deny` components. Basename, prefix, suffix, and component-path rules stay in `Policy`. The probes do not signal and do not rewrite syscall arguments. A flag run does not attach the LSM programs.
 
 ## Current limitations
 
-- `--enforce` does not stop the syscall that was entered. It does not cover `metadata_endpoint`, `unexpected_exec` alone, or `unusual_connect`. A missing or zero starttime in `TRACKED` skips the pid-reuse check. The `/proc` read and the `kill` are separate calls, so a pid can still be reused between them. The JSON line does not record the kill. Details and the manual check are in [usage.md](usage.md).
+- `kill` and `log` do not stop the syscall that was entered. `deny` returns `EPERM` from the LSM hook and does not increment `events_enforced`. None of the three covers `metadata_endpoint`, `unexpected_exec` alone, or `unusual_connect`. A missing or zero starttime in `TRACKED` skips the pid-reuse check. The `/proc` read and the `kill` are separate calls, so a pid can still be reused between them. The JSON line does not record the kill or the denial. The dentry walk allows a path deeper than 40 names, a component longer than 31 bytes, and a bind mount whose chain omits the denied name. Details and the manual kill check are in [usage.md](usage.md).
 - Pids are the daemon’s pid namespace. Container pids are not translated.
 - A child re-parented before attach is attributed only if some still-living ancestor matches the selector.
 - When the leader’s map key is removed, threads that never received their own key stop matching, and their exit was never emitted.
@@ -197,7 +228,7 @@ Derivation, for one decoded ring record:
 - Connect records the `sockaddr` only. DNS names are not recovered.
 - Only SIGINT runs the detach log. SIGTERM and `SIGKILL` do not. The kernel drops the probes when the process file descriptors close. A release panic aborts and also skips the log.
 - Probes are global. The miss path does not copy user memory, and it is not free: the tracepoint still runs.
-- The offset constants are not behind `target_arch`. A non-x86_64 kernel whose format file disagrees will refuse to attach. One whose format file happens to match has not been validated here.
+- The offset constants are not behind `target_arch`. A non-x86_64 kernel whose format file disagrees will refuse to attach. One whose format file happens to match has not been validated here. The deny member offsets are the same kind of constant. A vmlinux BTF that disagrees refuses the LSM attach and leaves the tracepoints unattached for that run, because the check runs before `Ebpf::load`. A flag run does not perform that check.
 - There is no probe for read, write, mmap, unlink, bind, or accept. There is no `sys_enter_open` and no `sched_process_exec`.
 
 Detection gaps and false positives are in [events-and-detection.md](events-and-detection.md).

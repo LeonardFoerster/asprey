@@ -27,14 +27,18 @@ pub use discover::{
     ProcInfo, Selector, TrackedSeed, list_briefs, parse_proc_stat, read_info, select_tree, task_dir,
 };
 pub use enforce::{EnforceAction, EnforceGate, enforce_gate, enforcement_action};
-pub use layout::validate_trace_formats;
-pub use observe::{EmitMode, INTEREST_NOISE, Observation, interpret, to_json_line};
+pub use layout::{validate_deny_layout, validate_trace_formats};
+pub use observe::{
+    EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
+};
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,
     Alert, Policy, Severity,
 };
 pub use proctree::{ProcTree, TreeUpdate};
-pub use rules::{ComponentRule, RuleAction, resolve_action};
+pub use rules::{
+    ComponentRule, RuleAction, RuleDecision, component_path, resolve_action, resolve_decision,
+};
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
 };
@@ -49,8 +53,10 @@ mod tests {
     use asprey_common::{Event, KIND_CONNECT, KIND_FORK, KIND_OPEN};
 
     use crate::{
-        EmitMode, EnforceAction, INTEREST_NOISE, Observation, Policy, ProcTree, StatusEvent,
-        StatusPhase, StatusTracker, enforcement_action, interpret, to_json_line,
+        ALERT_SENSITIVE_PATH, ComponentRule, EmitMode, EnforceAction, INTEREST_NOISE, Observation,
+        Policy, ProcTree, RuleAction, RuleDecision, Severity, StatusEvent, StatusPhase,
+        StatusTracker, component_path, enforcement_action, interpret, record_component_match,
+        resolve_decision, to_json_line,
     };
 
     const IDLE: Duration = Duration::from_millis(2_000);
@@ -131,9 +137,10 @@ mod tests {
         tracker.sample(now).phase
     }
 
+    /// Flag run: no component rules, built-in lists, `enforce` on.
     /// `blocked` is the caller's kill result. This test does not call `kill`.
-    fn finish(event: &Event, observation: &Observation, blocked: bool) -> Pipeline {
-        let action = enforcement_action(&observation.alerts);
+    fn finish(event: &Event, observation: &mut Observation, blocked: bool) -> Pipeline {
+        let action = flag_run_action(event, observation);
         let json = to_json_line(event, observation);
         let phase = observe_phase(event, observation, blocked);
         Pipeline {
@@ -145,22 +152,46 @@ mod tests {
         }
     }
 
+    fn flag_run_action(event: &Event, observation: &mut Observation) -> Option<EnforceAction> {
+        decide(event, observation, &[], true)
+    }
+
+    fn decide(
+        event: &Event,
+        observation: &mut Observation,
+        rules: &[ComponentRule],
+        enforce: bool,
+    ) -> Option<EnforceAction> {
+        let builtin_sensitive = observation.alerts.contains(&ALERT_SENSITIVE_PATH);
+        let decision = match component_path(event.kind, &observation.target) {
+            Some(path) => resolve_decision(path, rules, builtin_sensitive, enforce),
+            None => RuleDecision {
+                action: None,
+                component_hit: false,
+            },
+        };
+        if decision.component_hit {
+            record_component_match(observation, EmitMode::Default);
+        }
+        enforcement_action(decision.action)
+    }
+
     fn daemon_step(event: &Event, blocked: bool) -> Pipeline {
         let mut tree = ProcTree::new();
-        let observation = interpret(&mut tree, &Policy::builtin(), event, EmitMode::Default);
-        finish(event, &observation, blocked)
+        let mut observation = interpret(&mut tree, &Policy::builtin(), event, EmitMode::Default);
+        finish(event, &mut observation, blocked)
     }
 
     #[test]
     fn pipeline_matches_daemon_order() {
         let open = open_path(b"/home/a/.ssh/config");
         let mut tree = ProcTree::new();
-        let observation = interpret(&mut tree, &Policy::builtin(), &open, EmitMode::Default);
+        let mut observation = interpret(&mut tree, &Policy::builtin(), &open, EmitMode::Default);
         assert!(!observation.updates.is_empty());
         assert_eq!(observation.alerts, vec!["sensitive_path"]);
 
-        let killed = finish(&open, &observation, true);
-        let alerted = finish(&open, &observation, false);
+        let killed = finish(&open, &mut observation, true);
+        let alerted = finish(&open, &mut observation, false);
         assert!(killed.saw_tree_update);
         assert_eq!(killed.alerts, vec!["sensitive_path"]);
         assert_eq!(alerted.alerts, vec!["sensitive_path"]);
@@ -200,5 +231,40 @@ mod tests {
         assert!(fork.alerts.is_empty());
         assert_eq!(fork.action, None);
         assert_eq!(fork.phase, StatusPhase::Watching);
+
+        // Boot-file run: component rules are the only component source.
+        let mut policy = Policy::builtin();
+        policy.sensitive_components.clear();
+        let mut boot_tree = ProcTree::new();
+        let mut boot = interpret(&mut boot_tree, &policy, &open, EmitMode::AlertsOnly);
+        assert!(boot.alerts.is_empty());
+        let rules = [ComponentRule {
+            path: ".ssh".to_string(),
+            action: RuleAction::Deny,
+        }];
+        let builtin_sensitive = boot.alerts.contains(&ALERT_SENSITIVE_PATH);
+        let decision = resolve_decision(&boot.target, &rules, builtin_sensitive, true);
+        assert!(decision.component_hit);
+        assert_eq!(decision.action, Some(RuleAction::Deny));
+        record_component_match(&mut boot, EmitMode::AlertsOnly);
+        assert!(boot.alerts.contains(&ALERT_SENSITIVE_PATH));
+        assert_eq!(boot.severity, Some(Severity::High));
+        assert!(boot.emit);
+        assert_eq!(enforcement_action(decision.action), None);
+        assert_eq!(observe_phase(&open, &boot, true), StatusPhase::Blocked);
+
+        // A component log stays log when enforce is on and the built-in
+        // component list did not hit.
+        let log_open = open_path(b"/home/a/work/notes");
+        let mut log_tree = ProcTree::new();
+        let mut logged = interpret(&mut log_tree, &policy, &log_open, EmitMode::Default);
+        let log_rules = [ComponentRule {
+            path: "work".to_string(),
+            action: RuleAction::Log,
+        }];
+        assert_eq!(decide(&log_open, &mut logged, &log_rules, true), None);
+        assert_eq!(logged.alerts, vec!["sensitive_path"]);
+        assert_eq!(logged.severity, Some(Severity::High));
+        assert_eq!(observe_phase(&log_open, &logged, false), StatusPhase::Alert);
     }
 }

@@ -38,7 +38,7 @@ Workspace dependency pins are in the root `Cargo.toml`: `aya` 0.14.0, `aya-build
 ./scripts/check.sh
 ```
 
-`./scripts/check.sh` is the fast check. It does not load eBPF and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which of those alerts `--enforce` would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/config.yml` parsed by `parse_config`, including that a selector flag ignores a file that sets `enforce`). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
+`./scripts/check.sh` is the fast check. It does not load eBPF, does not attach the LSM programs, and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), component rules and `resolve_action` (`deny` beats `kill` beats `log`; a built-in sensitive path is `kill` only when `enforce` is on; a component `log` does not terminate), the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, a synthetic BTF blob that matches the deny member offsets and one that moves `file.f_path`, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `resolve_action`, `enforcement_action`, and `StatusTracker` agree on a flag-run kill and on a boot-file `deny`, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/config.yml` parsed by `parse_config`, including the nine `deny` rules, a list past the 64 cap, and that a selector flag ignores a file that sets `enforce`). There are no tests in `asprey` or `asprey-ebpf`. An ignored test reads the host `vmlinux` and is not part of this script. `scripts/smoke.sh` does not pass `--enforce` and does not load the boot file. The live steps for a kill are in [usage.md](usage.md). The live deny check is manual.
 
 The live check needs the release binary and root:
 
@@ -58,7 +58,7 @@ What you can see without extra tools:
 
 - Tracefs mismatch, before load. The error names the field, the offset the kernel reported, the offset the probe expected, and `Refusing to attach`. The files are `events/sched/sched_process_fork/format` and `events/syscalls/sys_enter_openat/format` under `/sys/kernel/tracing` or `/sys/kernel/debug/tracing`. Fork must have `child_pid` at offset 20 size 4. Openat must have `filename` at offset 24 size 8 and `flags` at offset 32 size 8. The openat file names each argument. It does not contain a field called `args`.
 - Object load failure. The error includes the Aya error, `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN`, and `/sys/kernel/btf/vmlinux`. It says nothing was attached. It does not name a probe.
-- Probe load or attach failure. The error names the program (`on_fork`, `on_exit`, `on_exec`, `on_execat`, `on_open`, `on_open2`, `on_connect`) and the tracepoint. Earlier probes from this process are released with the object.
+- Probe load or attach failure. The error names the program (`on_fork`, `on_exit`, `on_exec`, `on_execat`, `on_open`, `on_open2`, `on_connect`, and, when a rule is `deny`, `lsm_file_open`, `lsm_bprm_check`, `lsm_sk_connect`) and the hook. Earlier probes from this process are released with the object. A deny run that cannot read `/sys/kernel/security/lsm`, or that finds no whole entry `bpf`, refuses before the object is loaded. A vmlinux BTF member that disagrees with the compiled deny offsets does the same.
 - `RUST_LOG=debug` shows `tree seen`, `tree prune`, and a failed `setrlimit(RLIMIT_MEMLOCK)`. `setrlimit` failure does not stop startup. On a kernel that still charges locked memory for BPF, load may then fail.
 - The counter line. `dropped` is a full ring. `map_full` is a failed fork insert. `events_malformed` is a short record. `events_suppressed` is not loss. See [usage.md](usage.md).
 
@@ -77,21 +77,22 @@ packaging/asprey.service   systemd system unit; ExecStart has no flags
 scripts/smoke.sh           root functional check and open() timing
 asprey/src/main.rs         CLI, /proc sync, ring loop, stderr lines, status flags
 asprey/src/status_out.rs   /dev/tty status row and the stderr logger wrapper
-asprey/src/load.rs         embedded object, PROBES, TRACKED / STATS / EVENTS
+asprey/src/load.rs         embedded object, PROBES, LSM programs, TRACKED / DENY_COMP / STATS / EVENTS
 asprey/build.rs            aya_build::build_ebpf
-asprey-common/src/lib.rs   Event, TrackedProc, Counters, offsets, kind numbers
-asprey-ebpf/src/main.rs    tracepoint bodies
+asprey-common/src/lib.rs   Event, TrackedProc, Counters, deny key and cap, offsets, kind numbers
+asprey-ebpf/src/main.rs    tracepoint bodies and the three LSM hooks
 asprey-ebpf/build.rs       bpf-linker must be on PATH
 asprey-core/src/lib.rs     private mods, public re-exports
 asprey-core/src/policy.rs  schema, built-in lists, Policy::alerts
-asprey-core/src/enforce.rs gate for `--enforce` (sensitive_path only)
-asprey-core/src/observe.rs JSON line, noise filter, EmitMode
+asprey-core/src/rules.rs   component rules and resolve_action
+asprey-core/src/enforce.rs gate; terminate only when the resolved action is kill
+asprey-core/src/observe.rs JSON line, noise filter, EmitMode, component-match alert
 asprey-core/src/proctree.rs ancestry, pid reuse, prune
 asprey-core/src/discover.rs /proc scan and selector
 asprey-core/src/agents.rs   built-in agent catalog for `--auto` and the installed-path report
 asprey-core/src/track.rs   keep, stamp, and remove plans for TRACKED
 asprey-core/src/decode.rs  sockaddr formatting
-asprey-core/src/layout.rs  tracefs offset check
+asprey-core/src/layout.rs  tracefs offset check and the deny BTF member check
 asprey-core/src/config.rs  boot file parse and flag override (`parse_config`, `resolve`)
 asprey-core/src/status.rs  status source (sample) and the line text
 ```
@@ -117,7 +118,7 @@ asprey-core/src/status.rs  status source (sample) and the line text
 5. Run `cargo test -p asprey-core`.
 6. Document the list in [usage.md](usage.md) and the match in [events-and-detection.md](events-and-detection.md).
 
-A new `Policy` field needs `#[serde(default)]`. Otherwise files that omit the key fail to parse. `deny_unknown_fields` stays. Do not canonicalise paths in the matcher. The syscall string is the input on purpose. Do not put the rule in the kernel.
+A new `Policy` field needs `#[serde(default)]`. Otherwise files that omit the key fail to parse. `deny_unknown_fields` stays. Do not canonicalise paths in the matcher. The syscall string is the input on purpose. Leave basename, prefix, suffix, component-path, exec, address, and port rules in userspace. A component action lives in the boot file and in `resolve_action`. Only `deny` is inserted into `DENY_COMP`. Do not add a second walker.
 
 Fork and exit return no alerts. A connect is one if/else: a sensitive unix path, else a metadata address, else an unusual port. An open can add `sensitive_path`. An exec can add `sensitive_path` and `unexpected_exec`. `severity` on the JSON line is the maximum. You do not compute it in the daemon.
 
@@ -149,11 +150,13 @@ Break these only on purpose, and update the test and the docs.
 - `/proc/<pid>/stat` parsing starts after the last `)`, because `comm` may contain spaces and parentheses.
 - `format_sockaddr` emits `1.2.3.4:443`, `[2001::1]:80`, and `unix:/tmp/sock`.
 - `validate_trace_formats` accepts `child_pid` at offset 20 and rejects `child_pid` at offset 44.
-- The JSON object uses `"v": 2` and the field names in [usage.md](usage.md).
+- `validate_deny_layout` accepts the compiled member offsets and rejects a moved `file.f_path`. `./scripts/check.sh` does not read the host `vmlinux`.
+- `enforcement_action` returns terminate only for `RuleAction::Kill`. A rules list longer than 64, or a component longer than 31 bytes, is rejected at parse time.
+- The JSON object uses `"v": 2` and the field names in [usage.md](usage.md). It has no enforcement field.
 - `Event` is 256 bytes. `comm` is at offset 40. `target` is at offset 56.
 
 ## Hot path and safety
 
 Every open, exec, connect, fork, and exit on the machine enters a probe. The miss path must stay a hash lookup and a return. Do not allocate on the eBPF path. Do not log from the probe. Do not read file contents. The tool copies a path or a `sockaddr` and stops there.
 
-Asprey runs as root and attaches global tracepoints. A bug in the probe runs in kernel context on every matching syscall. Do not signal or rewrite a syscall from a probe. `--enforce` terminates from userspace, after `Policy::alerts`, and only for `sensitive_path`.
+Asprey runs as root and attaches global tracepoints. A bug in the probe runs in kernel context on every matching syscall. Do not signal or rewrite a syscall argument from a probe. `kill` and `log` run in userspace after the ring is read. `deny` returns `-EPERM` from the LSM hook when a component is in `DENY_COMP`. `./scripts/check.sh` does not attach those hooks. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` are not enforced.

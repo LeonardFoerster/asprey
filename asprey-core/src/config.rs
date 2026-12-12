@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use asprey_common::{DENY_KEY_LEN, MAX_DENY_COMPONENTS};
+
 use crate::observe::EmitMode;
 use crate::policy::Policy;
 use crate::rules::ComponentRule;
@@ -231,6 +233,12 @@ fn emit_mode(alerts_only: bool, all_events: bool) -> EmitMode {
 }
 
 fn validate_rules(rules: &[ComponentRule]) -> Result<(), String> {
+    if rules.len() > MAX_DENY_COMPONENTS as usize {
+        return Err(format!(
+            "rules list has {} entries; the cap is {MAX_DENY_COMPONENTS}",
+            rules.len()
+        ));
+    }
     for (index, rule) in rules.iter().enumerate() {
         validate_rule_path(&rule.path)?;
         if rules[..index]
@@ -253,8 +261,12 @@ fn validate_rule_path(path: &str) -> Result<(), String> {
     if path == "." || path == ".." {
         return Err(format!("rule path \"{path}\" is not a component"));
     }
-    if path.len() > 31 {
-        return Err(format!("rule path \"{path}\" is longer than 31 bytes"));
+    // The map key is the component plus a trailing NUL.
+    if path.len() > DENY_KEY_LEN - 1 {
+        return Err(format!(
+            "rule path \"{path}\" is longer than {} bytes",
+            DENY_KEY_LEN - 1
+        ));
     }
     Ok(())
 }
@@ -304,14 +316,29 @@ mod tests {
             Some(Path::new("/var/log/asprey/events.json"))
         );
         assert!(config.policy.is_none());
-        assert!(config.rules.is_empty());
         assert!(!config.status);
-        let run = resolve(Some(config), FlagSet::default()).unwrap();
+        let paths = [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".netrc",
+            ".kube",
+            ".docker",
+            ".azure",
+            ".password-store",
+            ".secrets",
+        ];
+        assert_eq!(config.rules.len(), paths.len());
+        for (rule, path) in config.rules.iter().zip(paths) {
+            assert_eq!(rule.path, path);
+            assert_eq!(rule.action, RuleAction::Deny);
+        }
+        let run = resolve(Some(config.clone()), FlagSet::default()).unwrap();
         assert!(run.auto);
         assert!(run.enforce);
         assert_eq!(run.emit, EmitMode::AlertsOnly);
         assert!(matches!(run.policy, PolicySource::Builtin));
-        assert!(run.rules.is_empty());
+        assert_eq!(run.rules, config.rules);
     }
 
     #[test]
@@ -389,11 +416,6 @@ rules:
 
     #[test]
     fn omitted_or_empty_rules_stay_empty() {
-        let shipped = parse_config(&shipped_text()).unwrap();
-        assert!(shipped.rules.is_empty());
-        let run = resolve(Some(shipped), FlagSet::default()).unwrap();
-        assert!(run.rules.is_empty());
-
         let small = parse_config("auto: true\n").unwrap();
         assert!(small.rules.is_empty());
         let run = resolve(Some(small), FlagSet::default()).unwrap();
@@ -454,6 +476,13 @@ rules:
         let text = format!("auto: true\nrules:\n  - path: {bad}\n    action: deny\n");
         let err = parse_config(&text).unwrap_err();
         assert!(err.contains(&bad), "{err}");
+
+        let mut over = String::from("auto: true\nrules:\n");
+        for index in 0..=64 {
+            over.push_str(&format!("  - path: c{index}\n    action: log\n"));
+        }
+        let err = parse_config(&over).unwrap_err();
+        assert!(err.contains("64"), "{err}");
 
         let text = "auto: true\nrules:\n  - path: work\n    action: kill\n";
         let config = parse_config(text).unwrap();

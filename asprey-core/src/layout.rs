@@ -3,7 +3,10 @@
 //! and a mismatched `filename` slot would read the wrong pointer, so the
 //! daemon refuses to attach.
 
-use asprey_common::{FORK_CHILD_PID_OFF, FORK_CHILD_PID_SIZE, SYSCALL_ARGS_OFF};
+use asprey_common::{
+    BINPRM_FILE_OFF, DENTRY_NAME_OFF, DENTRY_PARENT_OFF, FILE_F_PATH_OFF, FORK_CHILD_PID_OFF,
+    FORK_CHILD_PID_SIZE, PATH_DENTRY_OFF, QSTR_NAME_OFF, SYSCALL_ARGS_OFF,
+};
 
 /// Width of one per-syscall argument. `on_open` reads slot 1 (`filename`) and slot 2 (`flags`).
 const ARG_SLOT: usize = 8;
@@ -96,6 +99,328 @@ fn parse_field_line(line: &str) -> Option<TraceField> {
     })
 }
 
+const BTF_MAGIC_LE: u16 = 0xeb9f;
+const BTF_MAGIC_BE: u16 = 0x9feb;
+const KIND_INT: u8 = 1;
+const KIND_PTR: u8 = 2;
+const KIND_ARRAY: u8 = 3;
+const KIND_STRUCT: u8 = 4;
+const KIND_UNION: u8 = 5;
+const KIND_ENUM: u8 = 6;
+const KIND_FWD: u8 = 7;
+const KIND_TYPEDEF: u8 = 8;
+const KIND_VOLATILE: u8 = 9;
+const KIND_CONST: u8 = 10;
+const KIND_RESTRICT: u8 = 11;
+const KIND_FUNC: u8 = 12;
+const KIND_FUNC_PROTO: u8 = 13;
+const KIND_VAR: u8 = 14;
+const KIND_DATASEC: u8 = 15;
+const KIND_FLOAT: u8 = 16;
+const KIND_DECL_TAG: u8 = 17;
+const KIND_TYPE_TAG: u8 = 18;
+const KIND_ENUM64: u8 = 19;
+const WALK_DEPTH: u8 = 8;
+
+struct Member {
+    name_off: u32,
+    type_id: u32,
+    bit_off: u32,
+    bit_size: u32,
+}
+
+struct TypeRec {
+    kind: u8,
+    name_off: u32,
+    type_id: u32,
+    members: Vec<Member>,
+}
+
+struct FieldHit {
+    byte_off: usize,
+    type_id: u32,
+}
+
+struct ParsedBtf<'a> {
+    strings: &'a [u8],
+    types: Vec<TypeRec>,
+}
+
+/// Refuse to attach the deny hooks when `file`, `dentry`, `qstr`, or
+/// `linux_binprm` disagree with the offsets compiled into the probes.
+/// A wrong `d_name` offset would miss a credential directory or deny the
+/// wrong one. The offsets are not CO-RE.
+pub fn validate_deny_layout(btf: &[u8]) -> Result<(), String> {
+    let parsed = parse_btf(btf)?;
+    let file = parsed.find_struct("file")?;
+    let f_path = parsed.expect_field("file", file, &["f_path", "__f_path"], FILE_F_PATH_OFF)?;
+    let path = parsed.resolve_modifiers(f_path.type_id)?;
+    parsed.expect_field("path", path, &["dentry"], PATH_DENTRY_OFF)?;
+
+    let dentry = parsed.find_struct("dentry")?;
+    parsed.expect_field("dentry", dentry, &["d_parent"], DENTRY_PARENT_OFF)?;
+    let d_name = parsed.expect_field("dentry", dentry, &["d_name", "__d_name"], DENTRY_NAME_OFF)?;
+    let qstr = parsed.resolve_modifiers(d_name.type_id)?;
+    parsed.expect_field("qstr", qstr, &["name"], QSTR_NAME_OFF)?;
+
+    let binprm = parsed.find_struct("linux_binprm")?;
+    parsed.expect_field("linux_binprm", binprm, &["file"], BINPRM_FILE_OFF)?;
+    Ok(())
+}
+
+fn parse_btf(data: &[u8]) -> Result<ParsedBtf<'_>, String> {
+    if data.len() < 24 {
+        return Err("vmlinux BTF is truncated. Refusing to attach".to_string());
+    }
+    let magic = u16::from_le_bytes([data[0], data[1]]);
+    if magic == BTF_MAGIC_BE {
+        return Err("vmlinux BTF is not little-endian. Refusing to attach".to_string());
+    }
+    if magic != BTF_MAGIC_LE {
+        return Err("vmlinux BTF magic is not recognized. Refusing to attach".to_string());
+    }
+    if data[2] != 1 {
+        return Err(format!(
+            "vmlinux BTF version {} is unsupported. Refusing to attach",
+            data[2]
+        ));
+    }
+    let hdr_len = read_u32(data, 4)?;
+    if hdr_len < 24 {
+        return Err("vmlinux BTF header is truncated. Refusing to attach".to_string());
+    }
+    let hdr_len = usize::try_from(hdr_len).map_err(|_| refuse("vmlinux BTF header"))?;
+    if hdr_len > data.len() {
+        return Err("vmlinux BTF is truncated. Refusing to attach".to_string());
+    }
+    let type_off = u32_as_usize(read_u32(data, 8)?)?;
+    let type_len = u32_as_usize(read_u32(data, 12)?)?;
+    let str_off = u32_as_usize(read_u32(data, 16)?)?;
+    let str_len = u32_as_usize(read_u32(data, 20)?)?;
+    let type_start = hdr_len
+        .checked_add(type_off)
+        .ok_or_else(|| refuse("vmlinux BTF type section"))?;
+    let type_end = type_start
+        .checked_add(type_len)
+        .ok_or_else(|| refuse("vmlinux BTF type section"))?;
+    let str_start = hdr_len
+        .checked_add(str_off)
+        .ok_or_else(|| refuse("vmlinux BTF string section"))?;
+    let str_end = str_start
+        .checked_add(str_len)
+        .ok_or_else(|| refuse("vmlinux BTF string section"))?;
+    if type_end > data.len() || str_end > data.len() {
+        return Err("vmlinux BTF is truncated. Refusing to attach".to_string());
+    }
+    let strings = &data[str_start..str_end];
+    if strings.first() != Some(&0) {
+        return Err(
+            "vmlinux BTF string section is missing its leading NUL. Refusing to attach".to_string(),
+        );
+    }
+    Ok(ParsedBtf {
+        strings,
+        types: parse_types(&data[type_start..type_end])?,
+    })
+}
+
+fn parse_types(raw: &[u8]) -> Result<Vec<TypeRec>, String> {
+    let mut types = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        if raw.len() - pos < 12 {
+            return Err("vmlinux BTF type section is truncated. Refusing to attach".to_string());
+        }
+        let name_off = read_u32(raw, pos)?;
+        let info = read_u32(raw, pos + 4)?;
+        let type_id = read_u32(raw, pos + 8)?;
+        let kind = u8::try_from((info >> 24) & 0x1f).unwrap_or(0);
+        let vlen = usize::from(u16::try_from(info & 0xffff).unwrap_or(0));
+        let kflag = info >> 31 != 0;
+        pos += 12;
+        let extra = extra_len(kind, vlen)?;
+        if raw.len() - pos < extra {
+            return Err("vmlinux BTF type section is truncated. Refusing to attach".to_string());
+        }
+        let members = if kind == KIND_STRUCT || kind == KIND_UNION {
+            parse_members(&raw[pos..pos + extra], kflag)?
+        } else {
+            Vec::new()
+        };
+        types.push(TypeRec {
+            kind,
+            name_off,
+            type_id,
+            members,
+        });
+        pos += extra;
+    }
+    Ok(types)
+}
+
+fn extra_len(kind: u8, vlen: usize) -> Result<usize, String> {
+    let bytes = match kind {
+        KIND_INT | KIND_VAR | KIND_DECL_TAG => Some(4),
+        KIND_ARRAY => Some(12),
+        KIND_STRUCT | KIND_UNION | KIND_DATASEC | KIND_ENUM64 => vlen.checked_mul(12),
+        KIND_ENUM | KIND_FUNC_PROTO => vlen.checked_mul(8),
+        KIND_PTR | KIND_FWD | KIND_TYPEDEF | KIND_VOLATILE | KIND_CONST | KIND_RESTRICT
+        | KIND_FUNC | KIND_FLOAT | KIND_TYPE_TAG => Some(0),
+        _ => {
+            return Err(format!(
+                "vmlinux BTF kind {kind} is unsupported. Refusing to attach"
+            ));
+        }
+    };
+    bytes.ok_or_else(|| "vmlinux BTF type is too large. Refusing to attach".to_string())
+}
+
+fn parse_members(raw: &[u8], kflag: bool) -> Result<Vec<Member>, String> {
+    let mut members = Vec::with_capacity(raw.len() / 12);
+    let mut pos = 0;
+    while pos + 12 <= raw.len() {
+        let raw_off = read_u32(raw, pos + 8)?;
+        let (bit_off, bit_size) = if kflag {
+            (raw_off & 0x00ff_ffff, raw_off >> 24)
+        } else {
+            (raw_off, 0)
+        };
+        members.push(Member {
+            name_off: read_u32(raw, pos)?,
+            type_id: read_u32(raw, pos + 4)?,
+            bit_off,
+            bit_size,
+        });
+        pos += 12;
+    }
+    Ok(members)
+}
+
+impl ParsedBtf<'_> {
+    fn string(&self, off: u32) -> Result<&str, String> {
+        let off = u32_as_usize(off)?;
+        let rest = self
+            .strings
+            .get(off..)
+            .ok_or_else(|| refuse("vmlinux BTF string offset"))?;
+        let end = rest
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or_else(|| refuse("vmlinux BTF string"))?;
+        std::str::from_utf8(&rest[..end])
+            .map_err(|_| "vmlinux BTF string is not utf-8. Refusing to attach".to_string())
+    }
+
+    fn type_rec(&self, id: u32) -> Result<&TypeRec, String> {
+        if id == 0 {
+            return Err("vmlinux BTF type id 0 has no record. Refusing to attach".to_string());
+        }
+        let index = u32_as_usize(id - 1)?;
+        self.types
+            .get(index)
+            .ok_or_else(|| refuse("vmlinux BTF type id"))
+    }
+
+    fn resolve_modifiers(&self, mut id: u32) -> Result<u32, String> {
+        for _ in 0..WALK_DEPTH {
+            let kind = self.type_rec(id)?.kind;
+            match kind {
+                KIND_TYPEDEF | KIND_VOLATILE | KIND_CONST | KIND_RESTRICT | KIND_TYPE_TAG => {
+                    id = self.type_rec(id)?.type_id;
+                }
+                _ => return Ok(id),
+            }
+        }
+        Err("vmlinux BTF type modifiers are nested too deeply. Refusing to attach".to_string())
+    }
+
+    fn find_struct(&self, name: &str) -> Result<u32, String> {
+        for (index, ty) in self.types.iter().enumerate() {
+            if ty.kind == KIND_STRUCT && self.string(ty.name_off)? == name {
+                let id = u32::try_from(index + 1).map_err(|_| refuse("vmlinux BTF type id"))?;
+                return Ok(id);
+            }
+        }
+        Err(format!(
+            "vmlinux BTF has no struct `{name}`. Refusing to attach"
+        ))
+    }
+
+    fn find_field(
+        &self,
+        type_id: u32,
+        names: &[&str],
+        base: usize,
+        depth: u8,
+    ) -> Result<Option<FieldHit>, String> {
+        if depth > WALK_DEPTH {
+            return Ok(None);
+        }
+        let resolved = self.resolve_modifiers(type_id)?;
+        let ty = self.type_rec(resolved)?;
+        if ty.kind != KIND_STRUCT && ty.kind != KIND_UNION {
+            return Ok(None);
+        }
+        for member in &ty.members {
+            if member.bit_size != 0 || member.bit_off % 8 != 0 {
+                continue;
+            }
+            let byte = base
+                .checked_add(u32_as_usize(member.bit_off / 8)?)
+                .ok_or_else(|| refuse("vmlinux BTF field offset"))?;
+            let name = self.string(member.name_off)?;
+            if names.contains(&name) {
+                return Ok(Some(FieldHit {
+                    byte_off: byte,
+                    type_id: member.type_id,
+                }));
+            }
+            if name.is_empty()
+                && let Some(hit) = self.find_field(member.type_id, names, byte, depth + 1)?
+            {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+
+    fn expect_field(
+        &self,
+        root: &str,
+        type_id: u32,
+        names: &[&str],
+        expected: usize,
+    ) -> Result<FieldHit, String> {
+        let label = names[0];
+        match self.find_field(type_id, names, 0, 0)? {
+            Some(hit) if hit.byte_off == expected => Ok(hit),
+            Some(hit) => Err(format!(
+                "vmlinux BTF field {root}.{label} is at offset {}, the probe expects offset {expected}. Refusing to attach",
+                hit.byte_off
+            )),
+            None => Err(format!(
+                "vmlinux BTF has no field {root}.{label}. Refusing to attach"
+            )),
+        }
+    }
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Result<u32, String> {
+    let bytes = data
+        .get(offset..offset + 4)
+        .ok_or_else(|| refuse("vmlinux BTF"))?;
+    let bytes: [u8; 4] = bytes.try_into().map_err(|_| refuse("vmlinux BTF"))?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn u32_as_usize(value: u32) -> Result<usize, String> {
+    usize::try_from(value).map_err(|_| refuse("vmlinux BTF offset"))
+}
+
+fn refuse(what: &str) -> String {
+    format!("{what} is not usable. Refusing to attach")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -179,5 +504,160 @@ format:
         assert!(err.contains("filename"), "{err}");
         assert!(err.contains("offset 32"), "{err}");
         assert!(err.contains("offset 24"), "{err}");
+    }
+
+    struct BtfBuilder {
+        strings: Vec<u8>,
+        types: Vec<u8>,
+    }
+
+    impl BtfBuilder {
+        fn new() -> Self {
+            Self {
+                strings: vec![0],
+                types: Vec::new(),
+            }
+        }
+
+        fn intern(&mut self, text: &str) -> u32 {
+            if text.is_empty() {
+                return 0;
+            }
+            let off = u32::try_from(self.strings.len()).unwrap();
+            self.strings.extend(text.as_bytes());
+            self.strings.push(0);
+            off
+        }
+
+        fn add(
+            &mut self,
+            name: &str,
+            kind: u8,
+            vlen: u32,
+            kflag: bool,
+            type_or_size: u32,
+            extra: &[u8],
+        ) {
+            let name_off = self.intern(name);
+            let mut info = vlen | (u32::from(kind) << 24);
+            if kflag {
+                info |= 1 << 31;
+            }
+            self.types.extend(name_off.to_le_bytes());
+            self.types.extend(info.to_le_bytes());
+            self.types.extend(type_or_size.to_le_bytes());
+            self.types.extend(extra);
+        }
+
+        fn finish(self) -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend(0xeb9fu16.to_le_bytes());
+            out.push(1);
+            out.push(0);
+            out.extend(24u32.to_le_bytes());
+            out.extend(0u32.to_le_bytes());
+            let type_len = u32::try_from(self.types.len()).unwrap();
+            out.extend(type_len.to_le_bytes());
+            out.extend(type_len.to_le_bytes());
+            let str_len = u32::try_from(self.strings.len()).unwrap();
+            out.extend(str_len.to_le_bytes());
+            out.extend(self.types);
+            out.extend(self.strings);
+            out
+        }
+    }
+
+    fn member(name_off: u32, type_id: u32, byte_off: u32, bit_size: u32, kflag: bool) -> [u8; 12] {
+        let bit_off = byte_off.saturating_mul(8);
+        let raw = if kflag {
+            (bit_off & 0x00ff_ffff) | (bit_size << 24)
+        } else {
+            bit_off
+        };
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&name_off.to_le_bytes());
+        bytes[4..8].copy_from_slice(&type_id.to_le_bytes());
+        bytes[8..12].copy_from_slice(&raw.to_le_bytes());
+        bytes
+    }
+
+    /// Minimal vmlinux-shaped blob. `file_union_at` is the byte offset of the
+    /// anonymous union that holds `f_path`.
+    fn credential_btf(file_union_at: u32) -> Vec<u8> {
+        let mut btf = BtfBuilder::new();
+        let name_name = btf.intern("name");
+        let d_parent = btf.intern("d_parent");
+        let d_name = btf.intern("d_name");
+        let d_name_alt = btf.intern("__d_name");
+        let dentry_name = btf.intern("dentry");
+        let f_path = btf.intern("f_path");
+        let f_path_alt = btf.intern("__f_path");
+        let file_name = btf.intern("file");
+        let have_execfd = btf.intern("have_execfd");
+
+        // 1 int, 2 char*, 3 qstr, 4 const qstr, 5 dentry*, 6 dentry,
+        // 7 name union, 8 path, 9 const path, 10 f_path union, 11 file,
+        // 12 file*, 13 linux_binprm.
+        btf.add("byte", super::KIND_INT, 0, false, 1, &[0, 0, 0, 0]);
+        btf.add("", super::KIND_PTR, 0, false, 1, &[]);
+        let qstr_members = member(name_name, 2, 8, 0, false);
+        btf.add("qstr", super::KIND_STRUCT, 1, false, 16, &qstr_members);
+        btf.add("", super::KIND_CONST, 0, false, 3, &[]);
+        btf.add("", super::KIND_PTR, 0, false, 6, &[]);
+        let mut dentry_members = Vec::new();
+        dentry_members.extend(member(d_parent, 5, 24, 0, false));
+        dentry_members.extend(member(0, 7, 32, 0, false));
+        btf.add("dentry", super::KIND_STRUCT, 2, false, 64, &dentry_members);
+        let mut name_union = Vec::new();
+        name_union.extend(member(d_name, 4, 0, 0, false));
+        name_union.extend(member(d_name_alt, 3, 0, 0, false));
+        btf.add("", super::KIND_UNION, 2, false, 16, &name_union);
+        let path_members = member(dentry_name, 5, 8, 0, false);
+        btf.add("path", super::KIND_STRUCT, 1, false, 16, &path_members);
+        btf.add("", super::KIND_CONST, 0, false, 8, &[]);
+        let mut path_union = Vec::new();
+        path_union.extend(member(f_path, 9, 0, 0, false));
+        path_union.extend(member(f_path_alt, 8, 0, 0, false));
+        btf.add("", super::KIND_UNION, 2, false, 16, &path_union);
+        let file_members = member(0, 10, file_union_at, 0, false);
+        btf.add("file", super::KIND_STRUCT, 1, false, 256, &file_members);
+        btf.add("", super::KIND_PTR, 0, false, 11, &[]);
+        let mut binprm = Vec::new();
+        binprm.extend(member(have_execfd, 1, 56, 1, true));
+        binprm.extend(member(file_name, 12, 88, 0, true));
+        btf.add("linux_binprm", super::KIND_STRUCT, 2, true, 256, &binprm);
+        btf.finish()
+    }
+
+    #[test]
+    fn deny_layout_accepts_the_compiled_offsets() {
+        assert!(validate_deny_layout(&credential_btf(64)).is_ok());
+    }
+
+    #[test]
+    fn deny_layout_rejects_a_moved_f_path() {
+        let err = validate_deny_layout(&credential_btf(72)).unwrap_err();
+        assert!(err.contains("file.f_path"), "{err}");
+        assert!(err.contains("offset 72"), "{err}");
+        assert!(err.contains("offset 64"), "{err}");
+        assert!(err.contains("Refusing to attach"), "{err}");
+    }
+
+    #[test]
+    fn deny_layout_rejects_big_endian_magic() {
+        let mut bytes = credential_btf(64);
+        // Big-endian encoding of the BTF magic. A little-endian read is 0x9feb.
+        bytes[0] = 0xeb;
+        bytes[1] = 0x9f;
+        let err = validate_deny_layout(&bytes).unwrap_err();
+        assert!(err.contains("little-endian"), "{err}");
+        assert!(err.contains("Refusing to attach"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "reads the host vmlinux and is not part of check.sh"]
+    fn host_vmlinux_matches_deny_offsets() {
+        let bytes = std::fs::read("/sys/kernel/btf/vmlinux").expect("vmlinux BTF");
+        validate_deny_layout(&bytes).unwrap();
     }
 }

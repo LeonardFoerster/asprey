@@ -10,4 +10,4 @@
 | [../TODO.md](../TODO.md) | Open task cards for one agent session |
 | [rework_config.md](rework_config.md) | Planned boot-file rework. Not current behavior |
 
-The root [README](../README.md) is the short overview and quick start. These guides describe the tree as it is, except [rework_config.md](rework_config.md), which is a plan. They do not describe a policy language, a UI, or non-Linux targets. `--enforce` is the only enforcement path in the tree today.
+The root [README](../README.md) is the short overview and quick start. These guides describe the tree as it is, except [rework_config.md](rework_config.md), which is a plan. They do not describe a policy language, a UI, or non-Linux targets. A boot-file `rules` list can `deny`, `kill`, or `log` a path component. On a flag run, `--enforce` is what turns a built-in `sensitive_path` into `kill`.

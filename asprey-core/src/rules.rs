@@ -1,6 +1,7 @@
 //! One path component, one action. `Deny` is stricter than `Kill`, and
 //! `Kill` is stricter than `Log`. A path is never both denied and killed.
 
+use asprey_common::{KIND_CONNECT, KIND_EXEC, KIND_OPEN};
 use serde::Deserialize;
 
 /// What to do when a path component matches.
@@ -16,6 +17,14 @@ pub enum RuleAction {
 }
 
 impl RuleAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Deny => "deny",
+            Self::Kill => "kill",
+            Self::Log => "log",
+        }
+    }
+
     fn rank(self) -> u8 {
         match self {
             Self::Log => 1,
@@ -44,24 +53,34 @@ pub struct ComponentRule {
     pub action: RuleAction,
 }
 
-/// The stricter action for `path`, or `None` when nothing matches.
+/// Result of one component walk. `component_hit` is set only when a rule
+/// matched. A built-in sensitive path does not set it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleDecision {
+    pub action: Option<RuleAction>,
+    pub component_hit: bool,
+}
+
+/// The stricter action for `path`, and whether a component rule matched.
 ///
 /// Components are `path` split on `/`, with empty pieces dropped. The string
 /// is not canonicalized, so `..` stays a component. `builtin_sensitive` is a
 /// `sensitive_path` hit from a matcher other than the component list this
 /// run replaced. That hit is [`RuleAction::Kill`] when `enforce` is on and
-/// [`RuleAction::Log`] when it is off.
-pub fn resolve_action(
+/// [`RuleAction::Log`] when it is off. A built-in hit cannot deny.
+pub fn resolve_decision(
     path: &str,
     rules: &[ComponentRule],
     builtin_sensitive: bool,
     enforce: bool,
-) -> Option<RuleAction> {
+) -> RuleDecision {
     let mut chosen: Option<RuleAction> = None;
+    let mut component_hit = false;
     for component in path.split('/').filter(|piece| !piece.is_empty()) {
         let Some(rule) = rules.iter().find(|rule| rule.path == component) else {
             continue;
         };
+        component_hit = true;
         chosen = Some(match chosen {
             Some(current) => current.stricter(rule.action),
             None => rule.action,
@@ -80,7 +99,31 @@ pub fn resolve_action(
             None => builtin,
         });
     }
-    chosen
+    RuleDecision {
+        action: chosen,
+        component_hit,
+    }
+}
+
+/// The stricter action for `path`, or `None` when nothing matches.
+pub fn resolve_action(
+    path: &str,
+    rules: &[ComponentRule],
+    builtin_sensitive: bool,
+    enforce: bool,
+) -> Option<RuleAction> {
+    resolve_decision(path, rules, builtin_sensitive, enforce).action
+}
+
+/// Path a component rule sees. Open and exec use the syscall string. A unix
+/// connect uses the path after `unix:` when that path is non-empty. Other
+/// connects are not component events.
+pub fn component_path(kind: u32, target: &str) -> Option<&str> {
+    match kind {
+        KIND_OPEN | KIND_EXEC => Some(target),
+        KIND_CONNECT => target.strip_prefix("unix:").filter(|path| !path.is_empty()),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

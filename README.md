@@ -6,7 +6,7 @@
 
 **Asprey** is a low-overhead Linux runtime monitor for AI coding agents. Built in Rust with [Aya](https://aya-rs.dev/) eBPF, it attaches to kernel tracepoints, tracks an agent and its full descendant process tree, records process executions, file opens, and outbound network connections, evaluates them against a userspace security policy, and emits structured JSON telemetry.
 
-By default, Asprey **observes and logs**. When `--enforce` is enabled (or `enforce: true` in `/etc/asprey/config.yml`), Asprey sends `SIGKILL` to any tracked thread group that triggers a `sensitive_path` alert. It does not rewrite syscalls and does not load a kernel LSM deny path.
+A flag run **observes and logs** until `--enforce` is set. The shipped boot file denies nine credential path components from BPF LSM hooks. A `kill` rule, and a built-in `sensitive_path` while `enforce` is on, still send `SIGKILL` from userspace after the ring is read. The probes do not rewrite syscall arguments.
 
 ---
 
@@ -45,11 +45,11 @@ By default, Asprey **observes and logs**. When `--enforce` is enabled (or `enfor
 Version `0.1.0` (prototype):
 
 - **Flexible agent selection:** Target an agent by thread-group ID (`--pid`), `comm` or executable basename (`--name`), cgroup substring (`--cgroup`), or `--auto` (the built-in catalog: `claude-code`, `agy`, `codex`, and `grok`). Follows both pre-existing descendants (up to 32 parent-walk steps) and children spawned after attach.
-- **Minimal kernel footprint:** Attaches seven global tracepoints (`sched_process_fork`, `sched_process_exit`, `sys_enter_execve`, `sys_enter_execveat`, `sys_enter_openat`, `sys_enter_openat2`, `sys_enter_connect`). Untracked tasks hit a single `TRACKED` map lookup and return immediately without copying user memory.
+- **Minimal kernel footprint:** Attaches seven global tracepoints (`sched_process_fork`, `sched_process_exit`, `sys_enter_execve`, `sys_enter_execveat`, `sys_enter_openat`, `sys_enter_openat2`, `sys_enter_connect`). Untracked tasks hit a `TRACKED` map lookup and return immediately without copying user memory. When a boot-file rule has action `deny`, three BPF LSM programs (`file_open`, `bprm_check_security`, `socket_connect`) also attach and consult `DENY_COMP`.
 - **Startup tracefs validation:** Reads `events/sched/sched_process_fork/format` and `events/syscalls/sys_enter_openat/format` before loading eBPF programs, refusing to attach if the running kernel's tracepoint layout disagrees with the compiled `x86_64` offsets.
 - **Userspace policy & lineage:** Evaluates credential-like paths, cloud metadata IP addresses, unusual network-tool execs, and unusual destination ports in userspace, while maintaining an in-memory process tree to report root-first `ancestors` chains.
 - **Structured outputs:** Emits one JSON object per line (`v: 2`) to `stdout` or `--log-file`, operational logs and periodic counters to `stderr`, and an optional live single-row status indicator (`--status`) on `/dev/tty`.
-- **Optional enforcement (`--enforce`):** Terminates a thread group with `SIGKILL` on a `sensitive_path` hit, guarded by fail-safe PID and start-time checks.
+- **Deny, kill, and log:** The shipped file returns `EPERM` for `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, and `.secrets`. A flag run has no deny rules. `--enforce` on that run sends `SIGKILL` on a built-in `sensitive_path` hit, after the pid and start-time gate. `events_enforced` counts those signals. A `log` rule records the hit and leaves the process running.
 - **Boot configuration:** Running `asprey` with no selector flags reads `/etc/asprey/config.yml` (shipped in `configs/config.yml` and paired with `packaging/asprey.service`).
 
 ---
@@ -78,7 +78,8 @@ Asprey splits responsibility cleanly between kernel space and userspace: **the k
         +--> JSON event line (stdout or --log-file)
         +--> stderr detection / tree / counter logs
         +--> optional /dev/tty status row (--status)
-        +--> optional kill(pid, SIGKILL) (--enforce, sensitive_path only)
+        +--> optional EPERM from the deny hooks (boot-file deny components)
+        +--> optional kill(pid, SIGKILL) (a kill rule, or --enforce on a built-in sensitive path)
 ```
 
 ### Workspace Crates
@@ -86,9 +87,9 @@ Asprey splits responsibility cleanly between kernel space and userspace: **the k
 | Crate | Role |
 | --- | --- |
 | `asprey` | Host daemon binary: CLI parsing, `/etc/asprey/config.yml` loading, eBPF loader (`build.rs` embeds the `asprey-ebpf` object via `aya-build`), ring-buffer polling loop, JSON output, `stderr` logging, and `/dev/tty` status rendering. |
-| `asprey-core` | Pure-userspace logic with **no `aya` dependency**: policy matching, `ProcTree` lineage tracking, `/proc` discovery, event decoding, tracefs offset verification, enforcement gating, and `StatusTracker`. Can be tested without root or `CAP_BPF`. |
-| `asprey-common` | `no_std` `#[repr(C)]` POD types shared between eBPF and userspace (`Event`, `TrackedProc`, `Counters`, and layout constants). Aya `Pod` support is gated behind the `user` feature. |
-| `asprey-ebpf` | `no_std` eBPF tracepoint programs (`on_fork`, `on_exit`, `on_exec`, `on_execat`, `on_open`, `on_open2`, `on_connect`). Not a default workspace member; compiled with `--release` and debug info for BTF. |
+| `asprey-core` | Pure-userspace logic with **no `aya` dependency**: policy matching, component-rule actions, `ProcTree` lineage tracking, `/proc` discovery, event decoding, tracefs and deny-layout checks, enforcement gating, and `StatusTracker`. Can be tested without root or `CAP_BPF`. |
+| `asprey-common` | `no_std` `#[repr(C)]` POD types shared between eBPF and userspace (`Event`, `TrackedProc`, `Counters`, and layout constants, including the `DENY_COMP` key). Aya `Pod` support is gated behind the `user` feature. |
+| `asprey-ebpf` | `no_std` eBPF programs: the seven tracepoints, plus `lsm_file_open`, `lsm_bprm_check`, and `lsm_sk_connect` when a rule denies a component. Not a default workspace member; compiled with `--release` and debug info for BTF. |
 
 ### Kernel Probes & Shared Records
 
@@ -96,6 +97,7 @@ Asprey splits responsibility cleanly between kernel space and userspace: **the k
 - **Miss/hit behavior:** Syscall probes (`exec*`, `open*`, `connect`) and `on_fork` check `tid` first and fall back to `tgid` if the task is not the thread-group leader. `on_exit` checks **only** `tid` and removes that key.
 - **`Event` record:** Fixed `256`-byte `#[repr(C)]` struct (`align 8`) written to a `256 KiB` per-CPU ring buffer (`EVENTS`), carrying `ts_ns`, `pid`, `tid`, `ppid`, `root_pid`, `uid`, `kind`, `flags`, `aux`, `comm[16]`, and `target[200]`.
 - **Target capture limits:** File/exec paths are copied up to 200 bytes (199 + NUL); `sockaddr` copies 16 bytes (`AF_INET`), 28 bytes (`AF_INET6`), or 64 bytes (`AF_UNIX`, 62 bytes of path).
+- **`DENY_COMP` map:** Hash map of at most 64 keys. Each key is a 32-byte NUL-terminated component whose boot-file action is `deny`. The value is `1`. `kill` and `log` components are not inserted. The map stays empty on a flag run.
 
 ---
 
@@ -139,14 +141,35 @@ Stop cleanly with `Ctrl-C` (`SIGINT`), which finishes the status row, prints fin
 
 ### Running as a Systemd Service
 
-Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. The shipped [`configs/config.yml`](configs/config.yml) enables catalog auto-discovery, `--alerts-only`, `--enforce`, and logs JSON events to `/var/log/asprey/events.json`:
+Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. The shipped [`configs/config.yml`](configs/config.yml) enables catalog auto-discovery, `--alerts-only`, and `enforce: true`, logs JSON events to `/var/log/asprey/events.json`, and **denies** these nine components:
 
 ```yaml
 auto: true
 alerts_only: true
 enforce: true
 log_file: /var/log/asprey/events.json
+rules:
+  - path: .ssh
+    action: deny
+  - path: .aws
+    action: deny
+  - path: .gnupg
+    action: deny
+  - path: .netrc
+    action: deny
+  - path: .kube
+    action: deny
+  - path: .docker
+    action: deny
+  - path: .azure
+    action: deny
+  - path: .password-store
+    action: deny
+  - path: .secrets
+    action: deny
 ```
+
+`enforce: true` still turns the other built-in sensitive lists (basenames, prefixes, suffixes, component paths) into `kill`. A selector flag ignores this file, so those nine names are built-in components again and become `kill` only when `--enforce` is passed. That run does not attach the deny hooks.
 
 Install the binary, config, and [`packaging/asprey.service`](packaging/asprey.service):
 
@@ -196,7 +219,7 @@ At startup with `--auto`, Asprey also scans `PATH` and `$HOME/.local/bin` and lo
 | `--status-ms <N>` | `200` | Minimum redraw interval for `WATCHING` detail updates in ms (floor `50`). |
 | `--status-idle-ms <N>` | `2000` | Quiet duration before returning to `IDLE` in ms (floor `200`). |
 | `--status-hold-ms <N>` | `5000` | Hold duration for `ALERT` and `BLOCKED` reasons in ms (floor `200`). |
-| `--enforce` | off (flag run) | Send `SIGKILL` to the thread group on `sensitive_path` hits. |
+| `--enforce` | off (flag run) | On a flag run, send `SIGKILL` when a built-in sensitive path matches. A boot-file rule can `deny`, `kill`, or `log` a component instead. |
 
 ---
 
@@ -217,7 +240,7 @@ A `connect` event carries at most one alert, evaluated in priority order: `sensi
 
 Path matching operates case-sensitively on the raw syscall string (split on `/`) using five matchers defined in [`policies/default.json`](policies/default.json):
 
-- **Components** (`sensitive_components`): `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, `.secrets`
+- **Components** (`sensitive_components`): `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, `.secrets`. On a boot-file run this list is cleared and the shipped `rules` deny the same nine names. A flag run keeps the list.
 - **Component prefixes** (`sensitive_component_prefixes`): `.env` (matches `.env`, `.env.local`, etc.)
 - **Basenames** (`sensitive_basenames`): `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `credentials`, `credentials.json`, `credentials.yml`, `credentials.yaml`, `secrets.json`, `secrets.yaml`, `secrets.yml`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `.envrc`, `kubeconfig`, `service-account.json`
 - **Suffixes** (`sensitive_suffixes`): `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d`
@@ -235,12 +258,12 @@ In the default emit mode, `open` events are classified as `noise` and suppressed
 
 ## Enforcement (`--enforce`)
 
-Enforcement is **off** on flag-based runs unless `--enforce` is passed (it is enabled by default in `configs/config.yml`).
+A boot-file `rules` list names one path component and one action. `deny` is stricter than `kill`, and `kill` is stricter than `log`. The shipped file denies the nine components above. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations.
 
-- **What gets terminated:** Only `sensitive_path` alerts (`open`, `exec`, or `AF_UNIX` `connect`). `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` remain observations.
-- **How it works:** After `interpret` classifies the event in userspace, `terminate_group` calls `kill(pid, SIGKILL)` on the event's thread-group ID (`pid`).
-- **Fail-safe gating (`enforce_gate`):** Before signaling, Asprey refuses to kill PID `0`, PID `1`, or its own PID, and verifies that a non-zero `TRACKED` `starttime` still matches `/proc/<pid>/stat` to guard against PID reuse. If gated or if `kill` fails, Asprey logs `enforced fallback=alert-only reason=…` on `stderr` and leaves the event as an `ALERT`.
-- **Important caveat:** Because probes attach at `sys_enter` and the ring buffer is read asynchronously, the syscall has usually already entered/completed before `SIGKILL` is delivered; enforcement stops the process from continuing, but does not undo the syscall itself.
+- **`deny`:** Three LSM programs return `EPERM` (`-1`) when a tracked open, exec, or unix connect names a component in `DENY_COMP`. The open and exec hooks walk `dentry->d_parent` at most 40 names. The connect hook splits the kernel `sockaddr` path on `/`. An untracked task returns 0 without that walk. Stderr logs `denied action=deny errno=EPERM`. The process stays alive. `--status` shows `BLOCKED`. `events_enforced` does not increase. The hooks attach only when some rule is `deny`. If `/sys/kernel/security/lsm` has no whole entry `bpf`, or a program fails to load or attach, startup refuses and does not fall back to `kill`.
+- **`kill`:** After `interpret`, `terminate_group` calls `kill(pid, SIGKILL)` on the event's thread-group ID (`pid`). A component `kill` does not consult `--enforce`. A built-in sensitive path (basename, prefix, suffix, component path, and on a flag run the component list) is `kill` only when `enforce` is on. The gate refuses PID `0`, PID `1`, and the daemon's own PID, and it checks a non-zero `TRACKED` `starttime` against `/proc/<pid>/stat`. A skip or a failed `kill` logs `enforced fallback=alert-only reason=…` and leaves the row `ALERT`. `events_enforced` counts successful signals.
+- **`log`:** The detection line only. High severity stays `ALERT`. The syscall finishes.
+- **Flag run:** `--pid`, `--name`, `--cgroup`, or `--auto` ignores the boot file. There is no `deny`. `--enforce` is off unless that flag is set. `kill` and `log` do not fail the syscall, because the tracepoints are `sys_enter` and the ring is read later. The JSON line stays `"v": 2` and has no enforcement field. `--alerts-only` does not turn `deny` or `kill` off.
 
 ---
 
@@ -261,7 +284,9 @@ Key fields include `ts_ns` (monotonic `bpf_ktime_get_ns`), `kind`/`action` (`for
 Operational logs go to `stderr` via `env_logger` (default `info`; override with `RUST_LOG=warn` or `RUST_LOG=debug`):
 
 - `detection severity=… alerts=… action=…` (at `warn`) for every non-empty `alerts` hit.
-- `enforced action=kill signal=KILL …` or `enforced fallback=alert-only reason=…` (at `warn`) when `--enforce` is active.
+- `denied action=deny errno=EPERM …` (at `warn`) when a component rule denied the call. This is logged before `detection`. It does not increment `events_enforced`.
+- `enforced action=kill signal=KILL …` or `enforced fallback=alert-only reason=…` (at `warn`) when the resolved action is `kill`.
+- `rule path=… action=deny|kill|log` (at `info`) once per boot-file rule, after the `enforce=` line. A flag run with an empty list does not log these.
 - `tree track`, `tree fork`, `tree exec`, `tree exit`, `tree reparent`, `tree reuse`, `tree comm` (and `tree seen` / `tree prune` at `debug`).
 - Periodic and shutdown counters: `events_received`, `events_logged`, `events_suppressed`, `events_malformed`, `alerts_high`, `alerts_medium`, `events_enforced`, `tracked_tasks`, `tree_nodes`, `tree_alive`, `emitted`, `dropped`, `map_full`.
 
@@ -273,8 +298,8 @@ When `--status` is set (requires a controlling terminal at `/dev/tty`), Asprey r
 | --- | --- | --- |
 | `IDLE` | No attributed event within `--status-idle-ms` | `no recent activity` |
 | `WATCHING` | Recent non-high-severity activity (including medium alerts and noise) | `exec /usr/bin/git`, `read /tmp/notes.txt` |
-| `ALERT` | High-severity hit (`sensitive_path` without kill, or `metadata_endpoint`) held for `--status-hold-ms` | `accessed ~/.ssh/id_rsa` |
-| `BLOCKED` | Successful `--enforce` `SIGKILL` held for `--status-hold-ms` (outranks `ALERT`) | `blocked access to ~/.ssh/id_rsa` |
+| `ALERT` | High-severity hit that was not denied and was not a successful kill (`log`, a failed kill, or `metadata_endpoint`) held for `--status-hold-ms` | `accessed ~/.ssh/id_rsa` |
+| `BLOCKED` | A `deny` (the hook already returned `EPERM`) or a successful `SIGKILL`, held for `--status-hold-ms` (outranks `ALERT`) | `blocked access to ~/.ssh/id_rsa` |
 
 ---
 
@@ -284,6 +309,8 @@ When `--status` is set (requires a controlling terminal at `/dev/tty`), Asprey r
 - **Non-canonical paths & no content inspection:** Symlinks, `..` traversal, directory-fd relative paths that omit sensitive components, and paths exceeding 199 bytes (or 62 bytes for `AF_UNIX`) are not canonicalized or recovered.
 - **No DNS or payload visibility:** `connect` captures only the raw `sockaddr` (IP/port or Unix socket path), not DNS names. `read`, `write`, `mmap`, `unlink`, `bind`, and `accept` are not probed.
 - **Capacity & PID namespace:** `TRACKED` holds up to `16,384` thread IDs and `EVENTS` is `256 KiB` per CPU; overflows increment `map_full` or `dropped`. PIDs are in the daemon's namespace without container PID translation.
+- **`kill` and `log` do not fail the syscall:** The ring is read after `sys_enter`. `deny` returns `EPERM` from the LSM hook for a component in `DENY_COMP`. The dentry walk stops at 40 names and allows a deeper path. A component longer than 31 bytes is not a key. A bind mount whose dentry chain omits the component is allowed. `bpf_d_path` is not used.
+- **Deny needs BPF LSM:** A `deny` rule refuses to attach unless `/sys/kernel/security/lsm` contains a whole entry `bpf` and vmlinux BTF matches the compiled `file` / `dentry` / `qstr` / `linux_binprm` offsets. A flag run and a kill/log-only file do not attach those programs. `scripts/smoke.sh` stays a `--pid` run.
 - **Clean shutdown on `SIGINT` only:** `SIGTERM` and `SIGHUP` are not caught by the `ctrlc` handler; the kernel still detaches probes on fd close, but final counters and `detaching` logs are skipped.
 
 ---

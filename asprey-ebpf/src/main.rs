@@ -1,8 +1,11 @@
-//! Tracepoints for the agent process tree.
+//! Tracepoints for the agent process tree, and LSM hooks that deny a
+//! component in `DENY_COMP`.
 //!
 //! The miss path is one or two hash lookups and a return. User memory is
-//! copied only after the current task is known to be tracked. Program names
-//! stay within the 15-character BPF object-name limit.
+//! copied only after the current task is known to be tracked. The deny hooks
+//! read kernel memory only after that hit, and only with
+//! `bpf_probe_read_kernel`. Program names stay within the 15-character BPF
+//! object-name limit.
 //!
 //! Syscall argument offsets are the x86_64 per-syscall `sys_enter_*` record:
 //! an 8-byte header, a 4-byte `nr`, then `unsigned long` slots at byte 16.
@@ -17,14 +20,17 @@
 
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
-    bpf_probe_read_user, bpf_probe_read_user_str_bytes,
+    bpf_probe_read_kernel, bpf_probe_read_kernel_str_bytes, bpf_probe_read_user,
+    bpf_probe_read_user_str_bytes,
 };
-use aya_ebpf::macros::{map, tracepoint};
+use aya_ebpf::macros::{lsm, map, tracepoint};
 use aya_ebpf::maps::{HashMap, PerCpuArray, RingBuf};
-use aya_ebpf::programs::TracePointContext;
+use aya_ebpf::programs::{LsmContext, TracePointContext};
 use asprey_common::{
-    Counters, Event, FORK_CHILD_PID_OFF, KIND_CONNECT, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_OPEN,
-    MAX_TRACKED, RING_BUF_BYTES, SYSCALL_ARGS_OFF, TrackedProc,
+    BINPRM_FILE_OFF, Counters, DENY_KEY_LEN, DENTRY_NAME_OFF, DENTRY_PARENT_OFF, Event,
+    FILE_F_PATH_OFF, FORK_CHILD_PID_OFF, KIND_CONNECT, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_OPEN,
+    MAX_DENY_COMPONENTS, MAX_TRACKED, PATH_DENTRY_OFF, QSTR_NAME_OFF, RING_BUF_BYTES,
+    SYSCALL_ARGS_OFF, TrackedProc,
 };
 
 const ARG0: usize = SYSCALL_ARGS_OFF;
@@ -38,6 +44,19 @@ const AF_INET6: u16 = 10;
 
 #[map]
 static TRACKED: HashMap<u32, TrackedProc> = HashMap::with_max_entries(MAX_TRACKED, 0);
+
+/// Component text plus a trailing NUL. Value `1` means deny. Kill and log
+/// components are not inserted.
+#[map]
+static DENY_COMP: HashMap<[u8; DENY_KEY_LEN], u8> =
+    HashMap::with_max_entries(MAX_DENY_COMPONENTS, 0);
+
+/// `-EPERM`. A previous LSM denial is returned unchanged instead.
+const EPERM: i32 = -1;
+/// Stop at the root, or allow the call if a path is deeper than this.
+const WALK_MAX: usize = 40;
+/// `struct sockaddr_un` path, not counting the family.
+const UNIX_PATH_MAX: usize = 108;
 
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BUF_BYTES, 0);
@@ -301,6 +320,176 @@ fn copy_sockaddr(ptr: u64, family: u16, dest: &mut [u8]) {
             dest[1] = (family >> 8) as u8;
         }
     }
+}
+
+/// A non-zero previous return is another LSM's decision. Returning 0 here
+/// would allow the call.
+fn prior_or_untracked(prior: i32) -> Option<i32> {
+    if prior != 0 {
+        return Some(prior);
+    }
+    if tracked_for_current().is_none() {
+        return Some(0);
+    }
+    None
+}
+
+#[lsm(hook = "file_open")]
+pub fn lsm_file_open(ctx: LsmContext) -> i32 {
+    let prior: i32 = ctx.arg(1);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let file: *const u8 = ctx.arg(0);
+    if file_denied(file) { EPERM } else { 0 }
+}
+
+#[lsm(hook = "bprm_check_security")]
+pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
+    let prior: i32 = ctx.arg(1);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let bprm: *const u8 = ctx.arg(0);
+    let Some(file) = read_ptr(bprm, BINPRM_FILE_OFF) else {
+        return 0;
+    };
+    if file_denied(file) { EPERM } else { 0 }
+}
+
+#[lsm(hook = "socket_connect")]
+pub fn lsm_sk_connect(ctx: LsmContext) -> i32 {
+    let prior: i32 = ctx.arg(3);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let addr: *const u8 = ctx.arg(1);
+    let addrlen: i32 = ctx.arg(2);
+    if unix_denied(addr, addrlen) { EPERM } else { 0 }
+}
+
+fn file_denied(file: *const u8) -> bool {
+    let Some(dentry) = read_ptr(file, FILE_F_PATH_OFF + PATH_DENTRY_OFF) else {
+        return false;
+    };
+    dentry_denied(dentry)
+}
+
+/// Not inlined: one bounded loop, so the 512-byte stack is not shared with
+/// the unix path buffer.
+#[inline(never)]
+fn dentry_denied(mut dentry: *const u8) -> bool {
+    let mut steps = 0;
+    while steps < WALK_MAX {
+        if name_denied(dentry) {
+            return true;
+        }
+        let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) else {
+            return false;
+        };
+        // `dentry == d_parent` is the root. Its name was just checked.
+        if parent == dentry {
+            return false;
+        }
+        dentry = parent;
+        steps += 1;
+    }
+    false
+}
+
+fn name_denied(dentry: *const u8) -> bool {
+    let Some(name_ptr) = read_ptr(dentry, DENTRY_NAME_OFF + QSTR_NAME_OFF) else {
+        return false;
+    };
+    // One extra byte so a 31-byte name (a key) is distinct from a longer one.
+    let mut buf = [0u8; DENY_KEY_LEN + 1];
+    let len = match unsafe { bpf_probe_read_kernel_str_bytes(name_ptr, &mut buf) } {
+        Ok(bytes) => bytes.len(),
+        Err(_) => return false,
+    };
+    if len == 0 || len > DENY_KEY_LEN - 1 {
+        return false;
+    }
+    let mut key = [0u8; DENY_KEY_LEN];
+    key[..DENY_KEY_LEN - 1].copy_from_slice(&buf[..DENY_KEY_LEN - 1]);
+    deny_hit(&key)
+}
+
+/// Not inlined: the path buffer stays off the dentry walk's stack.
+#[inline(never)]
+fn unix_denied(addr: *const u8, addrlen: i32) -> bool {
+    if addr.is_null() || addrlen < 3 {
+        return false;
+    }
+    let Ok(family) = (unsafe { bpf_probe_read_kernel::<u16>(addr.cast()) }) else {
+        return false;
+    };
+    if family != AF_UNIX {
+        return false;
+    }
+    let mut limit = (addrlen as usize).saturating_sub(2);
+    if limit > UNIX_PATH_MAX {
+        limit = UNIX_PATH_MAX;
+    }
+    let Ok(first) = (unsafe { bpf_probe_read_kernel::<u8>(addr.wrapping_add(2)) }) else {
+        return false;
+    };
+    // A leading NUL is an abstract socket. It has no path components.
+    if first == 0 {
+        return false;
+    }
+    let mut key = [0u8; DENY_KEY_LEN];
+    let mut len = 0usize;
+    let mut too_long = false;
+    let mut index = 0usize;
+    while index < UNIX_PATH_MAX {
+        if index >= limit {
+            break;
+        }
+        let Ok(byte) = (unsafe { bpf_probe_read_kernel::<u8>(addr.wrapping_add(2 + index)) })
+        else {
+            return false;
+        };
+        if byte == 0 {
+            break;
+        }
+        if byte == b'/' {
+            if component_hit(&key, len, too_long) {
+                return true;
+            }
+            key = [0u8; DENY_KEY_LEN];
+            len = 0;
+            too_long = false;
+        } else if !too_long {
+            if len >= DENY_KEY_LEN - 1 {
+                too_long = true;
+            } else {
+                key[len] = byte;
+                len += 1;
+            }
+        }
+        index += 1;
+    }
+    component_hit(&key, len, too_long)
+}
+
+fn component_hit(key: &[u8; DENY_KEY_LEN], len: usize, too_long: bool) -> bool {
+    !too_long && len > 0 && deny_hit(key)
+}
+
+fn deny_hit(key: &[u8; DENY_KEY_LEN]) -> bool {
+    // Copy the value out before the next helper. A map pointer is not valid
+    // across helper calls.
+    unsafe { DENY_COMP.get(key).copied() } == Some(1)
+}
+
+fn read_ptr(base: *const u8, offset: usize) -> Option<*const u8> {
+    if base.is_null() {
+        return None;
+    }
+    let slot = unsafe { base.add(offset).cast::<*const u8>() };
+    let ptr = unsafe { bpf_probe_read_kernel(slot).ok()? };
+    if ptr.is_null() { None } else { Some(ptr) }
 }
 
 #[cfg(not(test))]

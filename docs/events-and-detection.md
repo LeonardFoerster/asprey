@@ -1,6 +1,6 @@
 # Events and detection
 
-Asprey records seven tracepoints and classifies them in userspace. The probes do not decide whether something is sensitive. `Policy::alerts` does, after the path or the socket address has been turned into a string. Fork and exit never alert. A hit does not fail the syscall. With `--enforce`, a `sensitive_path` hit then sends `SIGKILL` to that thread group. Other alerts stay observations.
+Asprey records seven tracepoints and classifies them in userspace. Those probes do not decide whether something is sensitive. `Policy::alerts` does, after the path or the socket address has been turned into a string. Fork and exit never alert. A tracepoint hit does not fail the syscall. A boot-file `deny` rule is matched again in the kernel: three LSM programs return `EPERM` when a path component is in `DENY_COMP`. `kill` and `log` still wait for the ring. On a flag run, `--enforce` turns a built-in `sensitive_path` into `SIGKILL`. Other alerts stay observations.
 
 The built-in lists below are `Policy::builtin()` and [`policies/default.json`](../policies/default.json). Passing `--policy` replaces them. The file schema is in [usage.md](usage.md).
 
@@ -41,20 +41,44 @@ Four codes exist.
 
 `severity` on the line is the higher of the alerts on that line. An exec of a sensitive path that is also an alert basename has both `sensitive_path` and `unexpected_exec`, and `severity` is `high`. A connect carries at most one alert, tested in this order: sensitive unix path, else metadata address, else unusual port. A unix socket is never an unusual port.
 
-## What `--enforce` terminates
+## Component rules
 
-The flag is off unless set. `enforcement_action` returns terminate only when the alert list contains `sensitive_path`. The daemon then sends `SIGKILL` to the thread-group id. How to turn it on, the fallback reasons, and the manual check are in [usage.md](usage.md).
+A boot-file `rules` entry is one whole component and one action: `deny`, `kill`, or `log`. `deny` is stricter than `kill`, and `kill` is stricter than `log`. `resolve_action` walks the path once. The string is split on `/`, empty pieces are dropped, and the match is case-sensitive. The path is not canonicalized.
 
-| Alert | Enforced |
+On a boot-file run, `sensitive_components` is cleared before `interpret`, so the file's rules are the only component source. A `policy:` section cannot put that list back. Prefixes, basenames, suffixes, component paths, exec names, metadata addresses, and unusual ports stay. A built-in `sensitive_path` from one of those remaining lists is `kill` when `enforce` is on and `log` when it is off. It cannot `deny`. The stricter of the component rules and that built-in result is the action.
+
+A selector-flag run ignores `rules`. It keeps the built-in component list, or the list in `--policy`. That list is `kill` only when `--enforce` is set. The run does not attach the deny hooks.
+
+A component match adds `sensitive_path` at high severity, including when the action is `log`. The event is not noise, so `--alerts-only` still emits it. `enforcement_action` returns terminate only when the resolved action is `kill`. `deny` and `log` do not.
+
+| Match | What happens |
 | --- | --- |
-| `sensitive_path` on `open` | yes, `SIGKILL` |
-| `sensitive_path` on `exec` | yes, including when `unexpected_exec` is also set |
-| `sensitive_path` on a unix `connect` | yes |
-| `metadata_endpoint` | no |
-| `unexpected_exec` alone | no |
-| `unusual_connect` | no |
+| component action `deny` | LSM hook returns `EPERM`. Stderr logs `denied`. No `SIGKILL`. Status `BLOCKED` |
+| component action `kill` | `SIGKILL` after the ring is read, including an exec that also has `unexpected_exec`. The flag is not consulted |
+| component action `log` | detection line. Status stays `ALERT` |
+| built-in `sensitive_path`, `enforce` on, no stricter component rule | `SIGKILL` |
+| built-in `sensitive_path`, `enforce` off | detection line |
+| `metadata_endpoint` | observation |
+| `unexpected_exec` alone | observation |
+| `unusual_connect` | observation |
 
-Fork and exit never alert, so they are not enforced. Tree updates are logged before the kill decision. The `enforced` line is logged before the `detection` line. A failed `kill` leaves the event as a normal high-severity detection. The JSON line is not changed. The status row is `BLOCKED` only after the signal is sent. Another successful kill replaces that `BLOCKED` text and restarts the hold. A high-severity event that was not killed does not replace it. The path that is matched is still the syscall string, so the gaps below apply to the kill as well as to the alert.
+Fork and exit never alert, so they have no action. Tree updates are logged before the action. The `denied` or `enforced` line is logged before the `detection` line. A failed `kill` leaves the event as a normal high-severity detection and the status row stays `ALERT`. The JSON line is not changed and stays `"v": 2`. `events_enforced` counts a successful `SIGKILL` only. Another blocked sample replaces `BLOCKED` and restarts the hold. A high-severity event that is not blocked does not replace it.
+
+`kill` and `log` see the syscall string: the open or exec `target`, or the path after `unix:` when that path is non-empty. An abstract unix socket (`unix:` with an empty path) is not a component event. The gaps below apply to those two actions.
+
+### What `deny` sees
+
+`deny` does not re-read the syscall string. After the task is in `TRACKED`, the hook reads kernel memory.
+
+`file_open` walks the opened file's dentry. `bprm_check_security` walks `linux_binprm.file`. The walk follows `d_parent` at most 40 names and stops when `dentry == d_parent` (the root). Each name is looked up in `DENY_COMP`. A name longer than 31 bytes cannot be a key, so it is a non-match. Reaching the 40-name bound without a match allows the call. A failed kernel read allows the call. The walk does not use `bpf_d_path`. A bind mount whose dentry chain does not contain the component is allowed. That miss is part of the match.
+
+`socket_connect` returns 0 unless the family is `AF_UNIX` and the first path byte is not NUL. The sockaddr at this hook is kernel memory. The path is split on `/`, empty pieces are dropped, and each component is looked up. The hook does not walk dentries for a connect. A path longer than the sockaddr holds is cut off. An abstract socket is allowed.
+
+An untracked task returns 0 before any of that. If another LSM already returned non-zero, that value is returned unchanged. The programs do not write the ring and do not signal. The tracepoint still emits the event, and userspace logs `denied` when the same component rule matches the syscall string.
+
+`DENY_COMP` holds only `deny` components. The key is 32 bytes, NUL-terminated. The value is `1`. The cap is 64. The map is filled after load and before the first `/proc` scan. A flag run leaves it empty because the hooks are not attached.
+
+The member offsets (`file.f_path` at 64, `path.dentry` at 8, `dentry.d_parent` at 24, `dentry.d_name` at 32, `qstr.name` at 8, `linux_binprm.file` at 88) are compiled in. They are not CO-RE. Before a deny attach, userspace reads vmlinux BTF and refuses when a member has moved. `f_path` and `d_name` sit in anonymous unions.
 
 ### Path rules
 
@@ -110,11 +134,11 @@ The filter is a prefix and a suffix on the syscall string. A relative `libfoo.so
 
 ## Status line
 
-`--status` does not change what is detected or what is written as JSON. It folds each interpreted event into a row on `/dev/tty`. High severity (`sensitive_path`, `metadata_endpoint`) is `ALERT` and keeps a short reason for the hold interval. A successful `--enforce` kill is `BLOCKED` for that same interval and outranks `ALERT`. Medium severity and ordinary events are `WATCHING`. No attributed event inside the idle interval returns to `IDLE`. Noise opens refresh that timer and do not replace a more specific watching detail. `--alerts-only` does not change the row. A dropped ring record, a failed path read, or a path the matchers miss does not move the row. The words, the reason text, the flags, and the limits of the indicator are in [usage.md](usage.md).
+`--status` does not change what is detected or what is written as JSON. It folds each interpreted event into a row on `/dev/tty`. High severity (`sensitive_path`, `metadata_endpoint`) is `ALERT` and keeps a short reason for the hold interval. A `deny`, and a `kill` that sent `SIGKILL`, are `BLOCKED` for that same interval and outrank `ALERT`. A `log` stays `ALERT`. Medium severity and ordinary events are `WATCHING`. No attributed event inside the idle interval returns to `IDLE`. Noise opens refresh that timer and do not replace a more specific watching detail. `--alerts-only` does not change the row and does not turn `deny` or `kill` off. A dropped ring record, a failed path read, or a path the matchers miss does not move the row. The words, the reason text, the flags, and the limits of the indicator are in [usage.md](usage.md).
 
 ## How to extend detection
 
-Keep the rule in userspace. The steps are in [development.md](development.md): extend `Policy::builtin`, mirror `policies/default.json`, match it from `Policy::alerts`, add a unit test.
+A basename, prefix, suffix, component path, exec name, address, or port stays in userspace. The steps are in [development.md](development.md): extend `Policy::builtin`, mirror `policies/default.json`, match it from `Policy::alerts`, add a unit test. A component action lives in the boot file and in `resolve_action`. Only `deny` is matched again from `DENY_COMP`. Do not add a second walk, and do not signal from a probe.
 
 Use the existing matchers (component, prefix, basename, suffix, component path) unless the new signal is actually a different shape, such as a new address or a new exec basename. A new JSON key needs `#[serde(default)]` so older files still load. Unknown keys stay rejected.
 
@@ -124,7 +148,7 @@ A new event kind is a new probe plus a `KIND_*` constant. It does not alert unti
 
 These are properties of the current matchers, not a backlog of features that already exist.
 
-**The path is not canonical.** A symlink, a path with `..`, or a file opened through a directory file descriptor whose path string does not contain `.ssh` will not match. A file whose contents are secret and whose name is ordinary will not match. The probe does not read the file.
+**The path is not canonical.** A symlink, a path with `..`, or a file opened through a directory file descriptor whose path string does not contain `.ssh` will not match `kill` or `log`. A file whose contents are secret and whose name is ordinary will not match. The probe does not read the file. `deny` follows `d_parent` instead of the syscall string, and still misses a bind mount whose chain omits the component, a name longer than 31 bytes, and a path deeper than 40 dentries. That bound is the match.
 
 **Names collide with ordinary files.** A project file named `credentials` or `secrets.json` alerts. A directory literally named `.ssh` alerts even when it is not a user's SSH directory. `.env.local` alerts because of the `.env` prefix.
 
