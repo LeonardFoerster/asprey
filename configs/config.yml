@@ -1,0 +1,4 @@
+auto: true
+alerts_only: true
+enforce: true
+log_file: /var/log/asprey/events.json

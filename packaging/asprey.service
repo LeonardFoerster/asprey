@@ -1,0 +1,13 @@
+[Unit]
+Description=Asprey agent monitor
+After=local-fs.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/local/bin/asprey
+Restart=on-failure
+LogsDirectory=asprey
+
+[Install]
+WantedBy=multi-user.target
