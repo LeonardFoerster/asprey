@@ -38,7 +38,7 @@ Workspace dependency pins are in the root `Cargo.toml`: `aya` 0.14.0, `aya-build
 ./scripts/check.sh
 ```
 
-`./scripts/check.sh` is the fast check. It does not load eBPF and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which of those alerts `--enforce` would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/config.yml` parsed by `parse_config`, including that a selector flag ignores a file that sets `enforce`). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
+`./scripts/check.sh` is the fast check. It does not load eBPF and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which of those alerts `--enforce` would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/example.yml` compiled in, `configs/config.yml` parsed by `parse_config`, a missing file uses the example, and a selector flag ignores a file that sets `enforce`), and the terminal frame strings (one plain operations-log record, a Watching row that contains `attached`, a deny row with process and path, stable banner width, no ANSI). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
 
 The live check needs the release binary and root:
 
@@ -72,11 +72,13 @@ The probes are attached for the life of the process. Ctrl-C logs `detaching` and
 Cargo.toml                 workspace
 rust-toolchain.toml
 policies/default.json      mirror of Policy::builtin(); not read unless --policy points here
-configs/config.yml         boot file copied to /etc/asprey/config.yml; not opened from the repo
+configs/example.yml        compiled default; used when /etc/asprey/config.yml is missing
+configs/config.yml         same run as the example; copied to /etc/asprey/config.yml
 packaging/asprey.service   systemd system unit; ExecStart has no flags
 scripts/smoke.sh           root functional check and open() timing
 asprey/src/main.rs         CLI, /proc sync, ring loop, stderr lines, status flags
-asprey/src/status_out.rs   /dev/tty status row and the stderr logger wrapper
+asprey/src/log_out.rs      wide-terminal frame, palette, sheen thread
+asprey/src/status_out.rs   /dev/tty status row; latest sample for the frame
 asprey/src/load.rs         embedded object, PROBES, TRACKED / STATS / EVENTS
 asprey/build.rs            aya_build::build_ebpf
 asprey-common/src/lib.rs   Event, TrackedProc, Counters, offsets, kind numbers
@@ -92,15 +94,16 @@ asprey-core/src/agents.rs   built-in agent catalog for `--auto` and the installe
 asprey-core/src/track.rs   keep, stamp, and remove plans for TRACKED
 asprey-core/src/decode.rs  sockaddr formatting
 asprey-core/src/layout.rs  tracefs offset check
-asprey-core/src/config.rs  boot file parse and flag override (`parse_config`, `resolve`)
+asprey-core/src/config.rs  boot file, example fallback, flag override (`parse_config`, `load_boot_config`, `resolve`)
 asprey-core/src/status.rs  status source (sample) and the line text
+asprey-core/src/report.rs  plain terminal frame, panels, and the operations-log line
 ```
 
 | Change | Where |
 | --- | --- |
 | CLI, scan loop, stderr, counters | `asprey/src/main.rs` |
 | Keep, stamp, and remove for one `TRACKED` value or one seed | `plan_reconcile` and `plan_sync_seed` in `asprey-core/src/track.rs`. The daemon writes the map and the stderr line. |
-| Tty status row | `asprey/src/status_out.rs` paints. `StatusTracker::sample` in `asprey-core/src/status.rs` is the source. The painter keeps a `StatusCursor`. |
+| Tty status row | `asprey/src/status_out.rs` paints. `StatusTracker::sample` in `asprey-core/src/status.rs` is the source. The painter keeps a `StatusCursor`. The wide-terminal frame in `asprey/src/log_out.rs` reads the latest sample and skips that row when it owns the tty. |
 | Attach list, map names, capability error text | `asprey/src/load.rs` |
 | Record layout, kind numbers, offsets, map and ring sizes | `asprey-common/src/lib.rs` |
 | Probe body | `asprey-ebpf/src/main.rs` |

@@ -11,6 +11,7 @@ mod layout;
 mod observe;
 mod policy;
 mod proctree;
+mod report;
 mod status;
 mod track;
 
@@ -19,7 +20,8 @@ pub use agents::{
     known_agent_ids, read_install_entries,
 };
 pub use config::{
-    BOOT_CONFIG_PATH, FileConfig, FlagSet, PolicySource, ResolvedRun, parse_config, resolve,
+    BOOT_CONFIG_PATH, EXAMPLE_CONFIG, FileConfig, FlagSet, LoadedBoot, PolicySource, ResolvedRun,
+    load_boot_config, parse_config, resolve,
 };
 pub use decode::{bytes_to_string, event_from_bytes, format_sockaddr};
 pub use discover::{
@@ -33,6 +35,11 @@ pub use policy::{
     Alert, Policy, Severity,
 };
 pub use proctree::{ProcTree, TreeUpdate};
+pub use report::{
+    FRAME_HISTORY, FRAME_MIN_COLS, FRAME_MIN_ROWS, FrameInput, Report, ReportFields, ReportKind,
+    ReportTone, TerminalFrame, format_report_line, panel_body, terminal_activity_row,
+    terminal_frame, terminal_panel, terminal_width,
+};
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
 };

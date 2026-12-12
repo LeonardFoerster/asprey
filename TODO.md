@@ -135,7 +135,9 @@ Stderr text is unchanged, including `tree track` only when `fresh` is true. `car
 
 **Layer.** `asprey-core`, `asprey`, docs, `configs`, `packaging`.
 
-**Acceptance.** `configs/config.yml` parses to catalog, alerts-only, `enforce: true`, and `/var/log/asprey/events.json`. A selector flag ignores that file. A missing file with no selector flag refuses to attach. `./scripts/check.sh` exits 0.
+**Acceptance.** `configs/config.yml` parses to catalog, alerts-only, `enforce: true`, and `/var/log/asprey/events.json`. A selector flag ignores that file. `./scripts/check.sh` exits 0.
+
+A later change compiles `configs/example.yml` and uses it when `/etc/asprey/config.yml` is missing. An unreadable or invalid boot file still refuses to attach.
 
 **Non-goals.** Enabling the service. A policy language, merging rules, new probes, or a kernel deny.
 

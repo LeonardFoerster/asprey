@@ -3,6 +3,9 @@
 //! The line has no trailing newline, so a later stderr record or JSON line
 //! that shares this terminal clears it first. A tty write error is ignored.
 //! The monitor keeps running.
+//!
+//! When the wide-terminal frame is pinned to this tty, the last-line row is
+//! not drawn. The frame reads [`StatusOut::latest_sample`] instead.
 
 use std::fs::File;
 use std::io::{self, Write};
@@ -11,15 +14,17 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use asprey_core::{StatusCursor, StatusSample, StatusTracker, format_status_line};
-use log::{Log, Metadata, Record};
 
 pub struct StatusOut {
     tty: File,
     line: String,
+    sample: Option<StatusSample>,
     on_screen: bool,
     finished: bool,
+    frame_pinned: bool,
     share_stdout: bool,
     share_stderr: bool,
+    on_sample: Option<Arc<dyn Fn(&StatusSample) + Send + Sync>>,
 }
 
 impl StatusOut {
@@ -31,9 +36,35 @@ impl StatusOut {
             share_stderr: same_file(tty_fd, io::stderr().as_raw_fd()),
             tty,
             line: String::new(),
+            sample: None,
             on_screen: false,
             finished: false,
+            frame_pinned: false,
+            on_sample: None,
         })
+    }
+
+    /// Latest phase, for a frame that must not scrape the tty row.
+    pub fn latest_sample(&self) -> Option<StatusSample> {
+        self.sample.clone()
+    }
+
+    pub fn frame_pinned(&self) -> bool {
+        self.frame_pinned
+    }
+
+    /// The frame owns this tty, so the last-line row is not drawn.
+    pub fn pin_frame(&mut self) {
+        self.frame_pinned = true;
+        if self.on_screen {
+            let _ = self.tty.write_all(b"\r\x1b[2K");
+            let _ = self.tty.flush();
+            self.on_screen = false;
+        }
+    }
+
+    pub fn set_on_sample(&mut self, hook: Arc<dyn Fn(&StatusSample) + Send + Sync>) {
+        self.on_sample = Some(hook);
     }
 
     pub fn shares_stdout(&self) -> bool {
@@ -45,7 +76,7 @@ impl StatusOut {
     }
 
     pub fn set_line(&mut self, line: &str) {
-        if self.finished || (self.line == line && self.on_screen) {
+        if self.finished || self.frame_pinned || (self.line == line && self.on_screen) {
             return;
         }
         self.line = line.to_string();
@@ -131,66 +162,19 @@ impl StatusRefresh {
         if !self.cursor.push(sample) {
             return;
         }
-        let line = format_status_line(sample);
-        out.lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .set_line(&line);
-    }
-}
-
-pub struct StatusLogger {
-    inner: env_logger::Logger,
-    status: Arc<Mutex<StatusOut>>,
-    share_stderr: bool,
-}
-
-impl StatusLogger {
-    pub fn install(status: Arc<Mutex<StatusOut>>) -> anyhow::Result<()> {
-        let share_stderr = status
-            .lock()
-            .unwrap_or_else(|err| err.into_inner())
-            .shares_stderr();
-        let logger =
-            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-                .target(env_logger::Target::Stderr)
-                .build();
-        let max_level = logger.filter();
-        log::set_boxed_logger(Box::new(Self {
-            inner: logger,
-            status,
-            share_stderr,
-        }))?;
-        log::set_max_level(max_level);
-        Ok(())
-    }
-}
-
-impl Log for StatusLogger {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.inner.enabled(metadata)
-    }
-
-    fn log(&self, record: &Record<'_>) {
-        if !self.inner.matches(record) {
-            return;
+        let hook = {
+            let mut guard = out.lock().unwrap_or_else(|err| err.into_inner());
+            guard.sample = Some(sample.clone());
+            let hook = guard.on_sample.clone();
+            if !guard.frame_pinned {
+                let line = format_status_line(sample);
+                guard.set_line(&line);
+            }
+            hook
+        };
+        if let Some(hook) = hook {
+            hook(sample);
         }
-        if self.share_stderr {
-            self.status
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .suspend();
-        }
-        self.inner.log(record);
-        if self.share_stderr {
-            self.status
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .repaint();
-        }
-    }
-
-    fn flush(&self) {
-        self.inner.flush();
     }
 }
 

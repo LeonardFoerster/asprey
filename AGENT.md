@@ -65,7 +65,7 @@ asprey       →  asprey-common, asprey-core, aya, libc, clap
 | Probe body, miss path, user-memory copy | `asprey-ebpf/src/main.rs` |
 | Attach list, map names, capability error text | `asprey/src/load.rs` |
 | CLI, scan loop, ring drain, stderr, counters, `kill` | `asprey/src/main.rs` |
-| Painting `/dev/tty` | `asprey/src/status_out.rs` |
+| Painting `/dev/tty` | `asprey/src/status_out.rs`. The wide-terminal frame is `asprey/src/log_out.rs`. |
 | Status phase and the line text | `asprey-core/src/status.rs` (`StatusTracker::sample`) |
 | Policy schema, built-in lists, `Policy::alerts` | `asprey-core/src/policy.rs` and `policies/default.json` |
 | JSON line and the noise filter | `asprey-core/src/observe.rs` |
@@ -76,7 +76,7 @@ asprey       →  asprey-common, asprey-core, aya, libc, clap
 | sockaddr formatting | `asprey-core/src/decode.rs` |
 | Tracefs offset check | `asprey-core/src/layout.rs` |
 | Whether an alert becomes a kill | `asprey-core/src/enforce.rs` |
-| Boot file parse and flag override | `asprey-core/src/config.rs` (`parse_config`, `resolve`). The daemon reads `/etc/asprey/config.yml` and applies the result. |
+| Boot file parse and flag override | `asprey-core/src/config.rs` (`parse_config`, `load_boot_config`, `resolve`). The daemon reads `/etc/asprey/config.yml` when that file exists. A missing file uses the compiled `configs/example.yml`. |
 
 A new `asprey-core` module is `src/<name>.rs`, a private `mod` in `lib.rs`, and a `pub use` of what the daemon should call. Keep `aya` out of that crate.
 
@@ -121,16 +121,16 @@ The `user` feature on `asprey-common` is what implements `aya::Pod`. The daemon 
 
 Startup order in `asprey/src/main.rs`:
 
-1. Parse the CLI. With no `--pid`, `--name`, `--cgroup`, or `--auto`, read `/etc/asprey/config.yml` and refuse to attach if it is missing, unreadable, or invalid. A selector flag ignores that file, so `scripts/smoke.sh` does not pick up `enforce: true` from it. Then reject `--pid 0`, an empty `--name` or `--cgroup`, and an empty selector. This happens before the logger and before `/dev/tty` is opened. `--auto`, from the flag or the file, fills the selector from the catalog.
-2. If `--status`, open `/dev/tty` before load. Failure returns without attaching.
-3. Load `--policy` when that flag is set. Otherwise use a `policy` section from the boot file, or `Policy::builtin()` when the section is omitted. A selector-flag run does not read the boot file. Log the policy line (`components`, `basenames`, `exec_names`, `metadata_addrs`, `unusual_ports`, `emit_mode`). If `--status`, log `status tty` with the timer values after the floors below. Then log `enforce=off` or `enforce=terminate class=sensitive_path`. With `--auto`, log `auto agents=…`. Then log `agent installed id=… path=…` for each catalog binary on `PATH` or `$HOME/.local/bin`. One `read_link` hop, the same id once, and the install is not a root. Those lines are before the tracefs check.
+1. Parse the CLI. With no `--pid`, `--name`, `--cgroup`, or `--auto`, read `/etc/asprey/config.yml`. A missing file uses the compiled `configs/example.yml` and later logs `config source=example`. An unreadable or invalid file refuses to attach. A selector flag ignores the file and the example, so `scripts/smoke.sh` does not pick up `enforce: true` from either. Then reject `--pid 0`, an empty `--name` or `--cgroup`, and an empty selector. This happens before the logger and before `/dev/tty` is opened. `--auto`, from the flag or the file, fills the selector from the catalog.
+2. If `--status`, open `/dev/tty` before load. Failure returns without attaching. The logger is installed next. When stderr is a terminal of at least 16 rows and 56 columns, it enters the alternate screen and draws the frame in `asprey/src/log_out.rs`. A smaller terminal prints `❯ asprey  ·  agent watch` and scrolling panels. When that frame is on the same tty, the header chip is the status row and the last-line row is not drawn. A pipe, a journal, or any other stderr that is not a terminal stays an `env_logger` record, so `scripts/smoke.sh` still sees `attached` as ordinary text. Default filter `info`. `RUST_LOG` overrides the filter. `RUST_LOG_STYLE` and `NO_COLOR` color the frame. A pipe stays plain. Truecolor needs `COLORTERM=truecolor` or `24bit`. Anything else uses the 16-color fallback.
+3. Load `--policy` when that flag is set. Otherwise use a `policy` section from the boot file, or `Policy::builtin()` when the section is omitted. A selector-flag run does not read the boot file or the example. When the example supplied the run, log `config source=example`, then log the policy line (`components`, `basenames`, `exec_names`, `metadata_addrs`, `unusual_ports`, `emit_mode`). If `--status`, log `status tty` with the timer values after the floors below. Then log `enforce=off` or `enforce=terminate class=sensitive_path`. With `--auto`, log `auto agents=…`. Then log `agent installed id=… path=…` for each catalog binary on `PATH` or `$HOME/.local/bin`. One `read_link` hop, the same id once, and the install is not a root. Those lines are before the tracefs check.
 4. Read the tracefs format files. Refuse to attach on mismatch. Nothing is loaded yet.
 5. Call `load`. It raises `RLIMIT_MEMLOCK` to infinity first. Failure of that call is a debug log and does not stop startup. It then loads the object and attaches every probe. A failure returns before the daemon stays attached. Earlier links from this process are dropped with the object.
 6. Open the JSON writer (`log_file` from the boot file, or `--log-file`, otherwise stdout). This is after attach. If the open fails, the probes drop with the process and `detaching` is not logged.
 7. Install the `ctrlc` handler. SIGINT only.
 8. Scan `/proc`, fill `TRACKED`, and log `tree track` for each new key. Then log `attached; watching for agent activity`. If the tree is empty, log `no process matched the selector yet; rescanning` after that line and before the first status paint.
 9. Drain the ring until the flag clears or the log pipe breaks.
-10. On a clean return, end the status row, print counters, log `detaching`, and drop the links.
+10. On a clean return, end the status row, restore the primary screen when the frame was up (the sheen thread is joined before that restore, then `finished` is printed), print counters, log `detaching`, and drop the links.
 
 Timer floors are applied with no extra log line. `--discover-ms`, `--status-idle-ms`, and `--status-hold-ms` below 200 become 200. `--status-ms` below 50 becomes 50. The ring poll waits 200 ms, or `min(effective --status-ms, 200)` when `--status` is set. `--stats-ms 0` skips the periodic counter line. A clean shutdown still prints the summary. If both `--alerts-only` and `--all-events` are set, alerts-only wins.
 
@@ -211,7 +211,7 @@ Do not put the rule in the kernel. Do not canonicalize paths in the matcher.
 
 ## Enforcement
 
-`--enforce` is off on a selector-flag run unless that flag is set. A start with no selector flag uses the boot file, and the shipped file sets `enforce: true`. Either way it adds no probe, no map, and no JSON field. The probes stay `sys_enter` tracepoints, so a hit does not fail the syscall. The ring is read later. The process can be killed. The syscall is not undone.
+`--enforce` is off on a selector-flag run unless that flag is set. A start with no selector flag uses `/etc/asprey/config.yml` or, when that file is missing, `configs/example.yml`. Both set `enforce: true`. Either way it adds no probe, no map, and no JSON field. The probes stay `sys_enter` tracepoints, so a hit does not fail the syscall. The ring is read later. The process can be killed. The syscall is not undone.
 
 `enforcement_action` returns terminate only when the alert list contains `sensitive_path`. That includes a sensitive open, a sensitive exec (including one that also has `unexpected_exec`), and a unix connect whose path is sensitive. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations.
 
@@ -225,7 +225,7 @@ Do not enforce metadata or medium alerts from this path. Do not signal from a pr
 
 `--status` is off unless set. The row is not a `log` record and is not JSON.
 
-`StatusTracker::sample` is the source. `asprey/src/status_out.rs` only paints `/dev/tty` and keeps its own `StatusCursor`. A later tray or agent reuses `sample`. It does not scrape the tty row and it does not add a socket, a file, or an HTTP channel.
+`StatusTracker::sample` is the source. `asprey/src/status_out.rs` paints `/dev/tty` and keeps its own `StatusCursor`. It also stores the latest sample. When the frame is pinned to that tty, the last-line row is not drawn and the header chip reads the sample. A later tray or agent reuses `sample`. It does not scrape the tty row and it does not add a socket, a file, or an HTTP channel.
 
 Phases are `idle`, `watching`, `alert`, and `blocked`.
 
@@ -266,7 +266,7 @@ cargo clippy -p asprey-core -p asprey-common -- -D warnings
 cargo test -p asprey-core
 ```
 
-Tests live in the same file under `#[cfg(test)]`. They cover policy (including `policies/default.json` against `Policy::builtin()`), which alerts `--enforce` would terminate, the kill gate, ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the known-agent catalog (`--auto`) and the installed-path report, the status tracker, one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (`plan_reconcile`, `plan_sync_seed`), and the boot file (`parse_config`, `resolve`, including that a selector flag ignores a file that sets `enforce`). There are no tests in `asprey` or `asprey-ebpf`.
+Tests live in the same file under `#[cfg(test)]`. They cover policy (including `policies/default.json` against `Policy::builtin()`), which alerts `--enforce` would terminate, the kill gate, ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the known-agent catalog (`--auto`) and the installed-path report, the status tracker, one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (`plan_reconcile`, `plan_sync_seed`), and the boot file (`parse_config`, `load_boot_config`, `resolve`, including that a missing file uses the example and a selector flag ignores a file that sets `enforce`), and the terminal frame strings. There are no tests in `asprey` or `asprey-ebpf`.
 
 The script lints `asprey-core` and `asprey-common` only. The daemon crate and the eBPF crate need a separate, explicit request. Clippy on `asprey` builds the eBPF object.
 

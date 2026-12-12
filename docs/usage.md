@@ -6,7 +6,7 @@ Clap name is `asprey`, version is `0.1.0`, and the about line is `Asprey: observ
 
 ## Flags
 
-With no selector flag, Asprey reads `/etc/asprey/config.yml` and refuses to attach if that file is missing or invalid. `--pid`, `--name`, `--cgroup`, or `--auto` skips the file and uses the flags alone. The first three are OR’d, and `--auto` ORs the built-in catalog into that selector. Repeat a flag to add another value. `--pid 1 2` is not one flag with two values.
+With no selector flag, Asprey reads `/etc/asprey/config.yml`. A missing file uses the compiled example [`configs/example.yml`](../configs/example.yml). An unreadable or invalid file refuses to attach. `--pid`, `--name`, `--cgroup`, or `--auto` skips the file and the example and uses the flags alone. The first three are OR’d, and `--auto` ORs the built-in catalog into that selector. Repeat a flag to add another value. `--pid 1 2` is not one flag with two values.
 
 | Flag | Default | Effect |
 | --- | --- | --- |
@@ -24,15 +24,15 @@ With no selector flag, Asprey reads `/etc/asprey/config.yml` and refuses to atta
 | `--status-ms <N>` | `200` | During a burst, how often a watching detail may be redrawn, in milliseconds. Values below 50 are raised to 50. With `--status`, the ring poll is `min(effective N, 200)` instead of 200. |
 | `--status-idle-ms <N>` | `2000` | Quiet time before the line returns to idle. Values below 200 are raised to 200. |
 | `--status-hold-ms <N>` | `5000` | How long an alert or blocked reason stays on the line. Values below 200 are raised to 200. |
-| `--enforce` | off on a flag-only run | On a `sensitive_path` hit, send `SIGKILL` to that thread group. A selector-flag run is off unless this flag is set. The shipped boot file sets `enforce: true`. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
+| `--enforce` | off on a flag-only run | On a `sensitive_path` hit, send `SIGKILL` to that thread group. A selector-flag run is off unless this flag is set. The example and the shipped boot file set `enforce: true`. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
 
-Passing none of `--pid`, `--name`, `--cgroup`, and `--auto` reads `/etc/asprey/config.yml` before `/dev/tty` is opened. A missing file exits with `read /etc/asprey/config.yml: …` and `Refusing to attach`. It does not attach. `--status` with no controlling terminal exits with `open /dev/tty: …; --status needs a controlling terminal` and does not attach.
+Passing none of `--pid`, `--name`, `--cgroup`, and `--auto` reads `/etc/asprey/config.yml` before `/dev/tty` is opened. A missing file uses the example and later logs `config source=example`. An unreadable file exits with `read /etc/asprey/config.yml: …` and `Refusing to attach`. An invalid file exits with `parse /etc/asprey/config.yml: …` and `Refusing to attach`. Neither of those attaches. `--status` with no controlling terminal exits with `open /dev/tty: …; --status needs a controlling terminal` and does not attach.
 
 A match pulls in tasks whose parent walk, up to 32 steps, already reaches that match. Children that existed before attach are included. The daemon’s own pid is never a root and is never itself inserted. If the first scan finds nothing, the daemon still attaches and warns `no process matched the selector yet; rescanning`.
 
 ## Boot
 
-`asprey` with no arguments is the boot command. It reads `/etc/asprey/config.yml`. The repo copy is `configs/config.yml`. The daemon does not open the repo copy. The shipped file is:
+`asprey` with no arguments is the boot command. It follows [`configs/example.yml`](../configs/example.yml), which is compiled into the binary. `/etc/asprey/config.yml` replaces that example when the file is present. [`configs/config.yml`](../configs/config.yml) parses to the same run and is the file the install commands copy. The settings are:
 
 ```yaml
 auto: true
@@ -324,10 +324,39 @@ There is no other config file. Ring size, map size, tracepoints, and the tracefs
 Two streams, plus an optional terminal row:
 
 - **JSON events**, one object per line, on stdout or `--log-file`. This is the data. `RUST_LOG` does not filter it.
-- **Operational logs** on stderr through `env_logger`. The default format puts a UTC timestamp, the level, and the target in front of the message. Lines from `main` use the target `asprey`. Parse events from the JSON stream only.
-- **Status line** on `/dev/tty` when `--status` is set. One rewritten row. It is not part of either stream. The phases and the reason text are in [Status line](#status-line).
+- **Operational logs** on stderr through `env_logger` when stderr is not a terminal. The default format puts a UTC timestamp, the level, and the target in front of the message. Lines from `main` use the target `asprey`. Parse events from the JSON stream only. `scripts/smoke.sh` redirects stderr to a file and waits for the word `attached` in that text.
+- **Wide terminal** when stderr is a terminal of at least 16 rows and 56 columns. The same terminal-visible lines are drawn in the frame below instead of as scrolling records. Policy, rule, tracking, and counter lines are not drawn there. Redirect stderr to keep the `env_logger` stream. See [Wide terminal](#wide-terminal).
+- **Status line** on `/dev/tty` when `--status` is set. One rewritten row, unless the frame owns that tty. Then the header chip is the row. It is not part of either stream. The phases and the reason text are in [Status line](#status-line).
 
 A returned error is a separate Rust `Error: …` line, not an `env_logger` record, and that path skips the final counter line. The exit status is non-zero. A clean Ctrl-C or a closed event pipe exits 0.
+
+### Wide terminal
+
+When stderr is a terminal at least 16 rows and 56 columns, Asprey switches to the alternate screen and draws one frame. A smaller terminal keeps a compact line, `❯ asprey  ·  agent watch`, and scrolling panels. `Finished` is the word `finished`, printed on the primary screen after the alternate screen is restored. `detaching` follows it. The sheen thread is joined before that restore.
+
+The frame does not add a search box, a second input loop, or a status phase of its own. `--status` still comes from `StatusTracker::sample`. With `--status`, the header chip is that phase (`· IDLE`, `❯ WATCHING`, `✘ ALERT`, `✘ BLOCKED`) and the detail string. Without `--status`, the header shows the newest report word, such as `WATCH` or `DENY`, and does not invent idle, watching, alert, or blocked.
+
+```
+  asprey                          ▌ WATCHING
+  ▰▰▰▰▰▱▱▱▱▱
+  ────────────────────────────────────────────
+  ╭─ activity ─────────────────────────────╮
+  │ ❯ ✘  agy     deny    …/test/ssh.txt   │
+  │   ⚠  agy     alert   high             │
+  │   ❯  —       watch   attached         │
+  │                                        │
+  │  process   agy                         │
+  │  path      /home/a/work/test/ssh.txt   │
+  │  result    EPERM                       │
+  │  ids       pid 1   tid 2   ppid 3      │
+  ╰────────────────────────────────────────╯
+  ────────────────────────────────────────────
+  ❯ watch    ✔ clear    ✘ deny    ⚠ warn
+```
+
+Newest event at the top. The panel keeps 32 rows. The log is the full record: redirect stderr, or read the JSON stream. Lines that scroll off the panel are not replayed on the frame. The bar under the wordmark is the only animation. It moves while `--status` is watching, alert, or blocked, and while a newer terminal row is not the quiet `attached` line. Idle, and that quiet line alone, leave the ramp still. The tick is 80 ms and repaints that one line. It does not change the ring poll.
+
+Color follows stderr, `RUST_LOG_STYLE`, and `NO_COLOR`. A pipe is plain. Truecolor (`COLORTERM=truecolor` or `24bit`) draws the lavender ramp. A terminal without it gets the same layout in the 16-color green, yellow, and red already used for tones, with dim borders. JSON `"v"` stays 2. Smoke redirects stderr, so it does not show this frame.
 
 ### JSON line
 
@@ -438,7 +467,7 @@ A failed stats read is `stats read failed: …` at warn, and the loop continues.
 
 ## Status line
 
-`--status` draws one row on the controlling terminal. It is not a JSON event and not an `env_logger` record. `RUST_LOG` does not filter it, and `RUST_LOG_STYLE` does not color it. The phase label is padded to eight columns.
+`--status` draws one row on the controlling terminal. It is not a JSON event and not an `env_logger` record. `RUST_LOG` does not filter it, and `RUST_LOG_STYLE` does not color that row. The phase label is padded to eight columns. When the wide-terminal frame owns that tty, the header chip is this row and the last line is not also drawn.
 
 ### How to run it
 

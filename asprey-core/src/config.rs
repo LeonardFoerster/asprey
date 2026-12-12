@@ -1,9 +1,10 @@
-//! Boot file and the choice between that file and the command line.
+//! Boot file and the choice between that file, the example, and the command line.
 //!
-//! A start with no selector flag reads [`BOOT_CONFIG_PATH`]. A start that
-//! already passes `--pid`, `--name`, `--cgroup`, or `--auto` ignores the
-//! file, so a one-off command keeps today's defaults. Bool flags can only
-//! force a value on. Timer flags are `Option` so an omitted flag does not
+//! A start with no selector flag reads [`BOOT_CONFIG_PATH`]. A missing file
+//! uses [`EXAMPLE_CONFIG`]. An unreadable or invalid file refuses to attach.
+//! A start that already passes `--pid`, `--name`, `--cgroup`, or `--auto`
+//! ignores both, so a one-off command keeps today's defaults. Bool flags can
+//! only force a value on. Timer flags are `Option` so an omitted flag does not
 //! replace a number from the file.
 
 use std::path::PathBuf;
@@ -15,6 +16,9 @@ use crate::policy::Policy;
 
 /// Path the daemon reads when the command line has no selector flag.
 pub const BOOT_CONFIG_PATH: &str = "/etc/asprey/config.yml";
+
+/// Repo example, compiled into the binary. Used when [`BOOT_CONFIG_PATH`] is missing.
+pub const EXAMPLE_CONFIG: &str = include_str!("../../configs/example.yml");
 
 const DEFAULT_DISCOVER_MS: u64 = 1000;
 const DEFAULT_STATS_MS: u64 = 5000;
@@ -108,19 +112,47 @@ pub struct ResolvedRun {
     pub status_hold_ms: u64,
 }
 
+/// Boot file the daemon will resolve. `from_example` is set when the machine
+/// file was missing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoadedBoot {
+    pub config: FileConfig,
+    pub from_example: bool,
+}
+
 pub fn parse_config(text: &str) -> Result<FileConfig, String> {
     serde_saphyr::from_str(text).map_err(|err| err.to_string())
+}
+
+/// Turn a read of [`BOOT_CONFIG_PATH`] into a config. `NotFound` selects the
+/// example. Any other read error, and a file that does not parse, refuses.
+pub fn load_boot_config(read: std::io::Result<String>) -> Result<LoadedBoot, String> {
+    match read {
+        Ok(text) => parse_config(&text)
+            .map(|config| LoadedBoot {
+                config,
+                from_example: false,
+            })
+            .map_err(|err| format!("parse {BOOT_CONFIG_PATH}: {err}. Refusing to attach")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(LoadedBoot {
+            config: example_config(),
+            from_example: true,
+        }),
+        Err(err) => Err(format!(
+            "read {BOOT_CONFIG_PATH}: {err}. Refusing to attach"
+        )),
+    }
+}
+
+fn example_config() -> FileConfig {
+    parse_config(EXAMPLE_CONFIG).expect("configs/example.yml")
 }
 
 pub fn resolve(file: Option<FileConfig>, flags: FlagSet) -> Result<ResolvedRun, String> {
     if flags.selector_present {
         return finish(false, flags_only(flags));
     }
-    let file = file.ok_or_else(|| {
-        format!(
-            "boot config {BOOT_CONFIG_PATH} is required when no --pid, --name, --cgroup, or --auto flag is set. Refusing to attach"
-        )
-    })?;
+    let file = file.unwrap_or_else(example_config);
     finish(true, from_file(file, flags))
 }
 
@@ -308,8 +340,34 @@ mod tests {
     fn empty_selector_fails() {
         let err = resolve(Some(parse_config("{}\n").unwrap()), FlagSet::default()).unwrap_err();
         assert!(err.contains("config selector is empty"), "{err}");
-        let err = resolve(None, FlagSet::default()).unwrap_err();
+    }
+
+    #[test]
+    fn missing_boot_file_uses_the_example() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "absent");
+        let loaded = load_boot_config(Err(missing)).unwrap();
+        assert!(loaded.from_example);
+        let shipped = parse_config(&shipped_text()).unwrap();
+        assert_eq!(loaded.config, shipped);
+        let run = resolve(None, FlagSet::default()).unwrap();
+        assert!(run.auto);
+        assert!(run.enforce);
+        assert_eq!(run.emit, EmitMode::AlertsOnly);
+        assert_eq!(
+            run.log_file.as_deref(),
+            Some(Path::new("/var/log/asprey/events.json"))
+        );
+        assert!(matches!(run.policy, PolicySource::Builtin));
+    }
+
+    #[test]
+    fn unreadable_or_invalid_boot_file_refuses() {
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        let err = load_boot_config(Err(denied)).unwrap_err();
         assert!(err.contains(BOOT_CONFIG_PATH), "{err}");
+        assert!(err.contains("Refusing to attach"), "{err}");
+        let err = load_boot_config(Ok("auto: true\nextra: 1\n".to_string())).unwrap_err();
+        assert!(err.contains("extra"), "{err}");
         assert!(err.contains("Refusing to attach"), "{err}");
     }
 

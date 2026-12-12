@@ -72,7 +72,7 @@ rules:
     action: deny
 ```
 
-The repo copy is still not opened by the daemon. Install copies it to `/etc/asprey/config.yml`, as [usage.md](usage.md) already says. A machine that keeps an older four-line file after the binary is upgraded will have an omitted `rules` key. On a boot-file start that means the nine components are no longer matched. The install step replaces the file in the same change that ships `deny`.
+`configs/example.yml` is compiled into the daemon and used when `/etc/asprey/config.yml` is missing. Install still copies a boot file to that path when the machine should differ from the example, as [usage.md](usage.md) already says. The example and `configs/config.yml` parse to the same run, so this change updates both. A machine that keeps an older four-line file after the binary is upgraded will have an omitted `rules` key. On a boot-file start that means the nine components are no longer matched. The install step replaces the file in the same change that ships `deny`.
 
 `enforce: true` remains so a built-in credential path that is not one of those components, such as `id_ed25519` or `/etc/shadow`, is still killed. A component rule does not consult that flag.
 

@@ -5,6 +5,7 @@
 //! line on `/dev/tty`.
 
 mod load;
+mod log_out;
 mod status_out;
 
 use std::io::{self, BufWriter, Write};
@@ -19,17 +20,17 @@ use std::time::{Duration, Instant};
 use asprey_common::{TrackedProc, kind_name};
 use asprey_core::{
     BOOT_CONFIG_PATH, EmitMode, EnforceGate, FlagSet, INTEREST_NOISE, Policy, PolicySource,
-    ProcSnapshot,
-    ProcTree, ReconcilePlan, SeedEdit, Selector, Severity, StatusEvent, StatusTracker, TrackedSeed,
-    TreeUpdate, enforce_gate, enforcement_action, event_from_bytes, include_known_agents,
-    installed_agents, interpret, known_agent_ids, list_briefs, parse_config, parse_proc_stat,
-    plan_reconcile, plan_sync_seed, read_info, read_install_entries, resolve, select_tree,
-    task_dir, to_json_line, validate_trace_formats,
+    ProcSnapshot, ProcTree, ReconcilePlan, SeedEdit, Selector, Severity, StatusEvent,
+    StatusTracker, TrackedSeed, TreeUpdate, enforce_gate, enforcement_action, event_from_bytes,
+    include_known_agents, installed_agents, interpret, known_agent_ids, list_briefs,
+    load_boot_config, parse_proc_stat, plan_reconcile, plan_sync_seed, read_info,
+    read_install_entries, resolve, select_tree, task_dir, to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
 
-use crate::status_out::{StatusLogger, StatusOut, StatusRefresh};
+use crate::log_out::Session;
+use crate::status_out::{StatusOut, StatusRefresh};
 
 use crate::load::{Probe, sum_counters};
 
@@ -129,20 +130,18 @@ fn flag_set(opt: &Opt) -> FlagSet {
 fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
     let flags = flag_set(&opt);
-    // A selector flag is a one-off run and skips the boot file, including
-    // when that file would turn enforcement on.
-    let file = if flags.selector_present {
+    // A selector flag is a one-off run and skips the boot file and the
+    // example, including when either would turn enforcement on.
+    let boot = if flags.selector_present {
         None
     } else {
-        let text = std::fs::read_to_string(BOOT_CONFIG_PATH).map_err(|err| {
-            anyhow::anyhow!(
-                "read {BOOT_CONFIG_PATH}: {err}. The boot file is required when no --pid, --name, --cgroup, or --auto flag is set. Refusing to attach"
-            )
-        })?;
-        Some(parse_config(&text).map_err(|err| {
-            anyhow::anyhow!("parse {BOOT_CONFIG_PATH}: {err}. Refusing to attach")
-        })?)
+        Some(
+            load_boot_config(std::fs::read_to_string(BOOT_CONFIG_PATH))
+                .map_err(anyhow::Error::msg)?,
+        )
     };
+    let from_example = boot.as_ref().is_some_and(|boot| boot.from_example);
+    let file = boot.map(|boot| boot.config);
     let run = resolve(file, flags).map_err(anyhow::Error::msg)?;
     let mut selector = Selector {
         pids: run.pids.clone(),
@@ -154,20 +153,22 @@ fn main() -> anyhow::Result<()> {
         include_known_agents(&mut selector);
     }
     // Open the tty before the logger so a missing terminal fails before
-    // attach, and so log lines can clear the status row they share with it.
-    let status = if run.status {
-        let out = StatusOut::open().map_err(|err| {
+    // attach. The frame, when stderr is a wide terminal, is entered by the
+    // logger and then pinned to this tty so the last-line row is not drawn.
+    let status_out = if run.status {
+        Some(StatusOut::open().map_err(|err| {
             anyhow::anyhow!("open /dev/tty: {err}; --status needs a controlling terminal")
-        })?;
-        let shared = Arc::new(Mutex::new(out));
-        StatusLogger::install(Arc::clone(&shared))?;
-        Some(shared)
+        })?)
     } else {
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
-            .target(env_logger::Target::Stderr)
-            .init();
         None
     };
+    let session = log_out::install()?;
+    let _restore = log_out::Restore(session.clone());
+    let status = status_out.map(|out| {
+        let shared = Arc::new(Mutex::new(out));
+        session.attach_status(Arc::clone(&shared));
+        shared
+    });
     let discover_every = Duration::from_millis(run.discover_ms.max(200));
     let stats_every = (run.stats_ms > 0).then(|| Duration::from_millis(run.stats_ms));
     let status_refresh_ms = run.status_ms.max(50);
@@ -185,6 +186,9 @@ fn main() -> anyhow::Result<()> {
         PolicySource::Inline(policy) => policy.clone(),
         PolicySource::Builtin => Policy::builtin(),
     };
+    if from_example {
+        log::info!("config source=example");
+    }
     log::info!(
         "policy components={} basenames={} exec_names={} metadata_addrs={} unusual_ports={} emit_mode={}",
         policy.sensitive_components.len(),
@@ -352,9 +356,11 @@ fn main() -> anyhow::Result<()> {
                 }
                 if observation.emit {
                     metrics.logged = metrics.logged.wrapping_add(1);
-                    if let Err(err) =
-                        output.write_line(&to_json_line(&event, &observation), status.as_deref())
-                    {
+                    if let Err(err) = output.write_line(
+                        &to_json_line(&event, &observation),
+                        status.as_deref(),
+                        &session,
+                    ) {
                         if err.kind() == io::ErrorKind::BrokenPipe {
                             log::info!("event log closed; stopping");
                             running.store(false, Ordering::SeqCst);
@@ -389,6 +395,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     drop(finish_status);
+    // Counters and `detaching` print on the primary screen. The sheen
+    // thread is joined before that restore.
+    session.restore_screen(true);
     print_stats(&probe, &tree, &metrics);
     log::info!("detaching");
     Ok(())
@@ -739,10 +748,21 @@ impl EventOut {
         })
     }
 
-    fn write_line(&mut self, line: &str, status: Option<&Mutex<StatusOut>>) -> io::Result<()> {
+    fn write_line(
+        &mut self,
+        line: &str,
+        status: Option<&Mutex<StatusOut>>,
+        session: &Session,
+    ) -> io::Result<()> {
+        // JSON on this tty would be written into the alternate screen.
+        if session.json_shares_frame() {
+            let result = write_record(&mut self.inner, line);
+            session.repaint_if_frame();
+            return result;
+        }
         if let Some(status) = status {
             let mut guard = status.lock().unwrap_or_else(|err| err.into_inner());
-            if guard.shares_stdout() {
+            if guard.shares_stdout() && !guard.frame_pinned() {
                 guard.suspend();
                 let result = write_record(&mut self.inner, line);
                 guard.repaint();

@@ -6,7 +6,7 @@
 
 **Asprey** is a low-overhead Linux runtime monitor for AI coding agents. Built in Rust with [Aya](https://aya-rs.dev/) eBPF, it attaches to kernel tracepoints, tracks an agent and its full descendant process tree, records process executions, file opens, and outbound network connections, evaluates them against a userspace security policy, and emits structured JSON telemetry.
 
-By default, Asprey **observes and logs**. When `--enforce` is enabled (or `enforce: true` in `/etc/asprey/config.yml`), Asprey sends `SIGKILL` to any tracked thread group that triggers a `sensitive_path` alert. It does not rewrite syscalls and does not load a kernel LSM deny path.
+A selector-flag run **observes and logs** unless `--enforce` is set. A start with no selector flag follows [`configs/example.yml`](configs/example.yml), or `/etc/asprey/config.yml` when that file is present. Both set `enforce: true`, so Asprey sends `SIGKILL` to any tracked thread group that triggers a `sensitive_path` alert. It does not rewrite syscalls and does not load a kernel LSM deny path.
 
 ---
 
@@ -48,9 +48,9 @@ Version `0.1.0` (prototype):
 - **Minimal kernel footprint:** Attaches seven global tracepoints (`sched_process_fork`, `sched_process_exit`, `sys_enter_execve`, `sys_enter_execveat`, `sys_enter_openat`, `sys_enter_openat2`, `sys_enter_connect`). Untracked tasks hit a single `TRACKED` map lookup and return immediately without copying user memory.
 - **Startup tracefs validation:** Reads `events/sched/sched_process_fork/format` and `events/syscalls/sys_enter_openat/format` before loading eBPF programs, refusing to attach if the running kernel's tracepoint layout disagrees with the compiled `x86_64` offsets.
 - **Userspace policy & lineage:** Evaluates credential-like paths, cloud metadata IP addresses, unusual network-tool execs, and unusual destination ports in userspace, while maintaining an in-memory process tree to report root-first `ancestors` chains.
-- **Structured outputs:** Emits one JSON object per line (`v: 2`) to `stdout` or `--log-file`, operational logs and periodic counters to `stderr`, and an optional live single-row status indicator (`--status`) on `/dev/tty`.
+- **Structured outputs:** Emits one JSON object per line (`v: 2`) to `stdout` or `--log-file`, operational logs and periodic counters to `stderr`, and an optional live single-row status indicator (`--status`) on `/dev/tty`. A terminal stderr at least 16 rows and 56 columns draws that activity in one frame instead of scrolling records.
 - **Optional enforcement (`--enforce`):** Terminates a thread group with `SIGKILL` on a `sensitive_path` hit, guarded by fail-safe PID and start-time checks.
-- **Boot configuration:** Running `asprey` with no selector flags reads `/etc/asprey/config.yml` (shipped in `configs/config.yml` and paired with `packaging/asprey.service`).
+- **Boot configuration:** Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. A missing file follows the compiled [`configs/example.yml`](configs/example.yml). [`configs/config.yml`](configs/config.yml) is the same run, copied into place for [`packaging/asprey.service`](packaging/asprey.service).
 
 ---
 
@@ -77,6 +77,7 @@ Asprey splits responsibility cleanly between kernel space and userspace: **the k
         |
         +--> JSON event line (stdout or --log-file)
         +--> stderr detection / tree / counter logs
+        +--> wide-terminal frame when stderr is a tty (16×56)
         +--> optional /dev/tty status row (--status)
         +--> optional kill(pid, SIGKILL) (--enforce, sensitive_path only)
 ```
@@ -139,7 +140,7 @@ Stop cleanly with `Ctrl-C` (`SIGINT`), which finishes the status row, prints fin
 
 ### Running as a Systemd Service
 
-Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. The shipped [`configs/config.yml`](configs/config.yml) enables catalog auto-discovery, `--alerts-only`, `--enforce`, and logs JSON events to `/var/log/asprey/events.json`:
+Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. When that file is missing, the daemon follows [`configs/example.yml`](configs/example.yml), which is compiled into the binary. The example enables catalog auto-discovery, `--alerts-only`, `--enforce`, and logs JSON events to `/var/log/asprey/events.json`:
 
 ```yaml
 auto: true
@@ -165,7 +166,7 @@ Verify with `systemctl status asprey` or `journalctl -u asprey`.
 
 ## Targeting Agents & CLI Reference
 
-Passing any selector flag (`--pid`, `--name`, `--cgroup`, or `--auto`) skips `/etc/asprey/config.yml`. Multiple selectors are **OR'd** together, and repeatable flags can be passed multiple times. On each `/proc` rescan, Asprey also pulls in any existing task whose parent chain reaches a matched process within 32 steps (excluding Asprey's own PID).
+Passing any selector flag (`--pid`, `--name`, `--cgroup`, or `--auto`) skips `/etc/asprey/config.yml` and the example. Multiple selectors are **OR'd** together, and repeatable flags can be passed multiple times. On each `/proc` rescan, Asprey also pulls in any existing task whose parent chain reaches a matched process within 32 steps (excluding Asprey's own PID).
 
 ### Built-in Agent Catalog (`--auto`)
 
@@ -235,7 +236,7 @@ In the default emit mode, `open` events are classified as `noise` and suppressed
 
 ## Enforcement (`--enforce`)
 
-Enforcement is **off** on flag-based runs unless `--enforce` is passed (it is enabled by default in `configs/config.yml`).
+Enforcement is **off** on flag-based runs unless `--enforce` is passed (it is enabled in `configs/example.yml` and in `configs/config.yml`).
 
 - **What gets terminated:** Only `sensitive_path` alerts (`open`, `exec`, or `AF_UNIX` `connect`). `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` remain observations.
 - **How it works:** After `interpret` classifies the event in userspace, `terminate_group` calls `kill(pid, SIGKILL)` on the event's thread-group ID (`pid`).
@@ -258,7 +259,25 @@ Key fields include `ts_ns` (monotonic `bpf_ktime_get_ns`), `kind`/`action` (`for
 
 ### Stderr Logs & Counters
 
-Operational logs go to `stderr` via `env_logger` (default `info`; override with `RUST_LOG=warn` or `RUST_LOG=debug`):
+When stderr is not a terminal, operational logs go to `stderr` via `env_logger` (default `info`; override with `RUST_LOG=warn` or `RUST_LOG=debug`). `scripts/smoke.sh` uses that path and matches the word `attached`.
+
+A terminal at least 16 rows and 56 columns draws the frame instead. Policy, rule, tracking, and counter lines stay off the frame. Redirect stderr to keep them. A smaller terminal prints `❯ asprey  ·  agent watch` and scrolling panels. After the frame restores the primary screen it prints `finished`, then the counter line and `detaching`.
+
+```
+  asprey                          ▌ WATCHING
+  ▰▰▰▰▰▱▱▱▱▱
+  ────────────────────────────────────────────
+  ╭─ activity ─────────────────────────────╮
+  │ ❯ ✘  agy     deny    …/test/ssh.txt   │
+  │   ⚠  agy     alert   high             │
+  │   ❯  —       watch   attached         │
+  ╰────────────────────────────────────────╯
+  ❯ watch    ✔ clear    ✘ deny    ⚠ warn
+```
+
+With `--status`, the header chip is the status phase. Without it, the header shows the newest report word and does not invent a phase. JSON `"v"` stays 2.
+
+Operational lines:
 
 - `detection severity=… alerts=… action=…` (at `warn`) for every non-empty `alerts` hit.
 - `enforced action=kill signal=KILL …` or `enforced fallback=alert-only reason=…` (at `warn`) when `--enforce` is active.
@@ -267,7 +286,7 @@ Operational logs go to `stderr` via `env_logger` (default `info`; override with 
 
 ### Live Terminal Status (`--status`)
 
-When `--status` is set (requires a controlling terminal at `/dev/tty`), Asprey renders a single rewritten status row:
+When `--status` is set (requires a controlling terminal at `/dev/tty`), Asprey renders a single rewritten status row. When the wide-terminal frame owns that tty, the header chip is this row and the last line is not also drawn.
 
 | Phase | Meaning | Example Detail |
 | --- | --- | --- |

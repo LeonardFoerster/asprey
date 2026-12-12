@@ -1,0 +1,13 @@
+# Example boot configuration, compiled into the asprey binary.
+# Asprey follows this file when /etc/asprey/config.yml is missing.
+# A file at that path replaces the example. --pid, --name, --cgroup, or
+# --auto skips both and uses the command line alone.
+
+# Follow the built-in agent catalog.
+auto: true
+# Write JSON only for events that raise an alert.
+alerts_only: true
+# SIGKILL the thread group on a sensitive_path alert.
+enforce: true
+# Alert JSON. packaging/asprey.service creates this directory.
+log_file: /var/log/asprey/events.json
