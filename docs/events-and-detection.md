@@ -1,0 +1,143 @@
+# Events and detection
+
+Asprey records seven tracepoints and classifies them in userspace. The probes do not decide whether something is sensitive. `Policy::alerts` does, after the path or the socket address has been turned into a string. Fork and exit never alert. A hit does not fail the syscall. With `--enforce`, a `sensitive_path` hit then sends `SIGKILL` to that thread group. Other alerts stay observations.
+
+The built-in lists below are `Policy::builtin()` and [`policies/default.json`](../policies/default.json). Passing `--policy` replaces them. The file schema is in [usage.md](usage.md).
+
+## Monitored events
+
+| Kind | Tracepoint | What is captured | Alert |
+| --- | --- | --- | --- |
+| `fork` | `sched/sched_process_fork` | New kernel pid in `pid` and `tid`. Parent tgid in `ppid`. Parent tid in `aux`. Forking thread's `comm`. `target` empty. The child is inserted into `TRACKED` with the parent's `root_tgid` and `starttime` 0. | none |
+| `exit` | `sched/sched_process_exit` | Exiting tid removed from `TRACKED`. `pid` is the thread-group id. `tid` is the exiting task. `target` empty. No leader fallback. | none |
+| `exec` | `sys_enter_execve`, `sys_enter_execveat` | Requested path in `target`. `comm` becomes that path's basename. `execve` flags are 0. `execveat` flags are syscall argument 4, truncated to `u32`. Recorded at enter, so a failed exec is included. | `sensitive_path` and/or `unexpected_exec` |
+| `open` | `sys_enter_openat`, `sys_enter_openat2` | Path in `target`. `flags` is the open flag word (`openat2`: low 32 bits of `open_how.flags`). `access` is `read`, `write`, or `rdwr` from the low two bits. | `sensitive_path` |
+| `connect` | `sys_enter_connect` | Formatted `sockaddr` in `target`. `flags` is the address family (`AF_UNIX` 1, `AF_INET` 2, `AF_INET6` 10). `aux` is the address length. | one of `sensitive_path`, `metadata_endpoint`, `unusual_connect` |
+
+Every event also carries `ts_ns` (`bpf_ktime_get_ns`), `uid` (low 32 bits of the current uid), `root_pid` (the agent's thread-group id stored in the map), and the kernel `comm` except where exec replaces it. The JSON line adds `interest`, `severity`, `alerts`, and `ancestors`. Field-by-field decoding is in [usage.md](usage.md).
+
+Copy sizes:
+
+| Target | Bytes copied | If the copy fails |
+| --- | --- | --- |
+| Path (`exec`, `open`) | at most 200, NUL-terminated | No event, and `dropped` is not incremented |
+| IPv4 `sockaddr` | 16 | Family read succeeded: event is still emitted, `target` formats as `af0` |
+| IPv6 `sockaddr` | 28 | same |
+| Unix `sockaddr` | 64 (2-byte family + 62 of path) | same |
+| Other address family | 2 (the family only) | `target` is `af<family>` |
+
+A Unix path longer than 62 bytes is truncated. A file path longer than 199 bytes plus a NUL is truncated. An abstract Unix socket, whose path starts with NUL, becomes `unix:` with an empty path.
+
+## Detection logic
+
+Four codes exist.
+
+| Code | Severity | When |
+| --- | --- | --- |
+| `sensitive_path` | high | An open, an exec, or a unix-socket connect touches a credential-like path |
+| `metadata_endpoint` | high | A connect whose formatted host is a configured metadata address |
+| `unexpected_exec` | medium | An exec whose basename is on the network-tool list |
+| `unusual_connect` | medium | An IPv4 or IPv6 connect to a configured port, including localhost |
+
+`severity` on the line is the higher of the alerts on that line. An exec of a sensitive path that is also an alert basename has both `sensitive_path` and `unexpected_exec`, and `severity` is `high`. A connect carries at most one alert, tested in this order: sensitive unix path, else metadata address, else unusual port. A unix socket is never an unusual port.
+
+## What `--enforce` terminates
+
+The flag is off unless set. `enforcement_action` returns terminate only when the alert list contains `sensitive_path`. The daemon then sends `SIGKILL` to the thread-group id. How to turn it on, the fallback reasons, and the manual check are in [usage.md](usage.md).
+
+| Alert | Enforced |
+| --- | --- |
+| `sensitive_path` on `open` | yes, `SIGKILL` |
+| `sensitive_path` on `exec` | yes, including when `unexpected_exec` is also set |
+| `sensitive_path` on a unix `connect` | yes |
+| `metadata_endpoint` | no |
+| `unexpected_exec` alone | no |
+| `unusual_connect` | no |
+
+Fork and exit never alert, so they are not enforced. Tree updates are logged before the kill decision. The `enforced` line is logged before the `detection` line. A failed `kill` leaves the event as a normal high-severity detection. The JSON line is not changed. The status row is `BLOCKED` only after the signal is sent. Another successful kill replaces that `BLOCKED` text and restarts the hold. A high-severity event that was not killed does not replace it. The path that is matched is still the syscall string, so the gaps below apply to the kill as well as to the alert.
+
+### Path rules
+
+The input is the syscall string, split on `/`, with empty pieces dropped. Matching is case-sensitive.
+
+- **Component.** The whole component equals the string. `.ssh` matches `/home/a/.ssh/config` and `proj/.ssh/id_ed25519`. It does not match `notssh` or a name that merely contains the letters.
+- **Component prefix.** The component equals the prefix, or the prefix plus `.` plus more. `.env` matches `.env` and `.env.local`. It does not match `environment`, `not.env`, or `.envrc`.
+- **Basename.** The final non-empty component equals the string. `id_ed25519` matches `/home/a/.ssh/id_ed25519` and also a relative `id_ed25519`. `credentials` does not match `mycredentials`.
+- **Suffix.** The path ends with the suffix, or the suffix is followed by `/`. `/etc/sudoers` matches that file and does not match `/etc/sudoers.bak`. `/etc/sudoers.d` matches the directory and `/etc/sudoers.d/90-cloud`. An empty suffix never matches.
+- **Component path.** A contiguous run of components equals the sequence. `.config/gh` matches `/home/a/.config/gh/hosts.yml` and does not match `/home/a/.config/gh-other/x`.
+
+Open and exec both use these five lists. A unix connect strips the `unix:` prefix and then uses the same lists. An empty path is not sensitive.
+
+### Built-in lists
+
+**Components:** `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, `.secrets`
+
+**Component prefixes:** `.env`
+
+**Basenames:** `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `credentials`, `credentials.json`, `credentials.yml`, `credentials.yaml`, `secrets.json`, `secrets.yaml`, `secrets.yml`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `.envrc`, `kubeconfig`, `service-account.json`
+
+**Suffixes:** `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, `/etc/sudoers.d`
+
+**Component paths:** `.config/gh`, `.config/gcloud`, `.local/share/keyrings`
+
+**Exec basenames (medium):** `nc`, `ncat`, `netcat`, `socat`, `nmap`, `tcpdump`, `mitmproxy`, `ngrok`, `chisel`, `proxychains`, `proxychains4`, `masscan`
+
+**Metadata addresses (high):** `169.254.169.254`, `169.254.170.2`, `fd00:ec2::254`
+
+Compared to the host part of the formatted target. `169.254.169.254:80` matches. A DNS name such as `metadata.internal` does not, because the probe never sees the name. IPv6 must match the `Display` form, `fd00:ec2::254`.
+
+**Unusual ports (medium):** `4444`, `1337`, `31337`
+
+`127.0.0.1:4444` matches. `127.0.0.1:9` does not. That is why the smoke test expects the connect event and does not expect an alert on it.
+
+### What is not an alert
+
+- Fork and exit.
+- An open or exec of an ordinary path, including `/usr/bin/git` and `/etc/hostname`.
+- A connect to any port other than the three above, and any address other than the metadata list.
+- A connect whose family is not IPv4, IPv6, or Unix (`af…`), except a unix path that itself matches a sensitive rule.
+
+### Noise, which is separate from alerts
+
+Default logging drops some opens even when they are not alerts. An alert is never dropped as noise. An open is noise when the path is empty, or when it is:
+
+- `/proc`, `/proc/…`, `/sys`, `/sys/…`, or `/dev/…` (`/dev` alone is not noise)
+- under `/usr/lib/`, `/usr/lib64/`, `/lib/`, `/lib64/`, `/usr/share/locale/`, or `/usr/lib/locale/`
+- ending in `.so`, or containing `.so.`
+- ending in `/ld.so.cache` or `/locale-archive`
+
+The filter is a prefix and a suffix on the syscall string. A relative `libfoo.so` still matches. Fork, exec, exit, connect, and ordinary file opens are not noise. `--all-events` writes noise. `--alerts-only` writes only alerts. If both are set, `--alerts-only` wins.
+
+## Status line
+
+`--status` does not change what is detected or what is written as JSON. It folds each interpreted event into a row on `/dev/tty`. High severity (`sensitive_path`, `metadata_endpoint`) is `ALERT` and keeps a short reason for the hold interval. A successful `--enforce` kill is `BLOCKED` for that same interval and outranks `ALERT`. Medium severity and ordinary events are `WATCHING`. No attributed event inside the idle interval returns to `IDLE`. Noise opens refresh that timer and do not replace a more specific watching detail. `--alerts-only` does not change the row. A dropped ring record, a failed path read, or a path the matchers miss does not move the row. The words, the reason text, the flags, and the limits of the indicator are in [usage.md](usage.md).
+
+## How to extend detection
+
+Keep the rule in userspace. The steps are in [development.md](development.md): extend `Policy::builtin`, mirror `policies/default.json`, match it from `Policy::alerts`, add a unit test.
+
+Use the existing matchers (component, prefix, basename, suffix, component path) unless the new signal is actually a different shape, such as a new address or a new exec basename. A new JSON key needs `#[serde(default)]` so older files still load. Unknown keys stay rejected.
+
+A new event kind is a new probe plus a `KIND_*` constant. It does not alert until `Policy::alerts` grows an arm for it. `interpret` will still insert the task into the tree through `ProcTree::ensure`.
+
+## False positives and gaps
+
+These are properties of the current matchers, not a backlog of features that already exist.
+
+**The path is not canonical.** A symlink, a path with `..`, or a file opened through a directory file descriptor whose path string does not contain `.ssh` will not match. A file whose contents are secret and whose name is ordinary will not match. The probe does not read the file.
+
+**Names collide with ordinary files.** A project file named `credentials` or `secrets.json` alerts. A directory literally named `.ssh` alerts even when it is not a user's SSH directory. `.env.local` alerts because of the `.env` prefix.
+
+**`foo.so` is hidden.** A project file whose syscall path ends in `.so` or contains `.so.` is noise unless it also matches a sensitive rule. A secret stored under a library-like name and not on the sensitive lists is dropped in the default emit mode.
+
+**Failed execs are included.** `sys_enter_execve` records the attempt. A failing `nc` still alerts `unexpected_exec`. There is no `sched_process_exec` probe to confirm the image changed.
+
+**Short and odd addresses.** Unix paths longer than 62 bytes are cut off, so a sensitive suffix past that point is invisible. An abstract Unix socket becomes `unix:` and does not match a path. If the `sockaddr` body copy fails after the family was read, the line is `af0` and will not match metadata or a port. IPv6 metadata matches only the exact formatted host.
+
+**Threads without their own key.** A thread that was already running at attach matches open, exec, and connect through its leader, and emits no exit. When the leader's key is removed, those threads disappear from the log without an exit event.
+
+**Attribution gaps.** Pids are the daemon's namespace. A child whose ancestor chain was already re-parented to init before attach is included only if some living ancestor still matches the selector. The original parent cannot be recovered. Parent walks stop at 32 steps.
+
+**The map and the ring lose events quietly.** More than 16,384 tracked thread ids increments `map_full`. The fork line is still emitted, and later syscalls from that child miss unless another key (its leader) hits. A full ring increments `dropped` and the event is gone. A failed path read produces neither an event nor a `dropped` count.
+
+**No content, no DNS, no other syscalls.** Reads and writes of an already-open fd are invisible. Unlink, bind, and accept are invisible. A connect to a metadata hostname is invisible unless the address is one of the three configured literals.
