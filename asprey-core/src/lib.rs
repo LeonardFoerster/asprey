@@ -1,0 +1,202 @@
+//! Userspace logic that does not need a kernel. Policy, the process tree,
+//! `/proc` discovery, track-map plans, and event decoding live here so they
+//! can be tested without `CAP_BPF`.
+
+mod agents;
+mod config;
+mod decode;
+mod discover;
+mod enforce;
+mod layout;
+mod observe;
+mod policy;
+mod proctree;
+mod status;
+mod track;
+
+pub use agents::{
+    InstallEntry, InstalledAgent, auto_selector, include_known_agents, installed_agents,
+    known_agent_ids, read_install_entries,
+};
+pub use config::{
+    BOOT_CONFIG_PATH, FileConfig, FlagSet, PolicySource, ResolvedRun, parse_config, resolve,
+};
+pub use decode::{bytes_to_string, event_from_bytes, format_sockaddr};
+pub use discover::{
+    ProcInfo, Selector, TrackedSeed, list_briefs, parse_proc_stat, read_info, select_tree, task_dir,
+};
+pub use enforce::{EnforceAction, EnforceGate, enforce_gate, enforcement_action};
+pub use layout::validate_trace_formats;
+pub use observe::{EmitMode, INTEREST_NOISE, Observation, interpret, to_json_line};
+pub use policy::{
+    ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,
+    Alert, Policy, Severity,
+};
+pub use proctree::{ProcTree, TreeUpdate};
+pub use status::{
+    StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
+};
+pub use track::{
+    ProcSnapshot, ReconcilePlan, SeedEdit, SeedPlan, TrackEdit, plan_reconcile, plan_sync_seed,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use asprey_common::{Event, KIND_CONNECT, KIND_FORK, KIND_OPEN};
+
+    use crate::{
+        EmitMode, EnforceAction, INTEREST_NOISE, Observation, Policy, ProcTree, StatusEvent,
+        StatusPhase, StatusTracker, enforcement_action, interpret, to_json_line,
+    };
+
+    const IDLE: Duration = Duration::from_millis(2_000);
+    const HOLD: Duration = Duration::from_millis(5_000);
+
+    struct Pipeline {
+        alerts: Vec<&'static str>,
+        saw_tree_update: bool,
+        action: Option<EnforceAction>,
+        phase: StatusPhase,
+        json: String,
+    }
+
+    fn put_bytes(dst: &mut [u8], src: &[u8]) {
+        dst[..src.len()].copy_from_slice(src);
+    }
+
+    fn open_path(path: &[u8]) -> Event {
+        let mut event = Event::new();
+        event.kind = KIND_OPEN;
+        event.pid = 11;
+        event.tid = 11;
+        event.ppid = 10;
+        event.root_pid = 10;
+        event.ts_ns = 50;
+        put_bytes(&mut event.comm, b"bash");
+        put_bytes(&mut event.target, path);
+        event
+    }
+
+    /// Address family 2 is `AF_INET`. The port is big-endian, matching `format_sockaddr`.
+    fn connect_v4(octets: [u8; 4], port: u16) -> Event {
+        let mut event = Event::new();
+        event.kind = KIND_CONNECT;
+        event.pid = 11;
+        event.tid = 11;
+        event.ppid = 10;
+        event.root_pid = 10;
+        event.ts_ns = 60;
+        event.flags = 2;
+        let port = port.to_be_bytes();
+        let sockaddr = [
+            2, 0, port[0], port[1], octets[0], octets[1], octets[2], octets[3],
+        ];
+        put_bytes(&mut event.target, &sockaddr);
+        put_bytes(&mut event.comm, b"bash");
+        event
+    }
+
+    fn fork_event() -> Event {
+        let mut event = Event::new();
+        event.kind = KIND_FORK;
+        event.pid = 12;
+        event.tid = 12;
+        event.ppid = 11;
+        event.root_pid = 10;
+        event.ts_ns = 70;
+        put_bytes(&mut event.comm, b"bash");
+        event
+    }
+
+    fn observe_phase(event: &Event, observation: &Observation, blocked: bool) -> StatusPhase {
+        let mut tracker = StatusTracker::with_home(IDLE, HOLD, Some("/home/a".to_string()));
+        let now = Instant::now();
+        tracker.observe(
+            now,
+            StatusEvent {
+                kind: event.kind,
+                access: observation.access,
+                target: &observation.target,
+                comm: &observation.comm,
+                noise: observation.interest == INTEREST_NOISE,
+                severity: observation.severity,
+                alerts: &observation.alerts,
+                blocked,
+            },
+        );
+        tracker.sample(now).phase
+    }
+
+    /// `blocked` is the caller's kill result. This test does not call `kill`.
+    fn finish(event: &Event, observation: &Observation, blocked: bool) -> Pipeline {
+        let action = enforcement_action(&observation.alerts);
+        let json = to_json_line(event, observation);
+        let phase = observe_phase(event, observation, blocked);
+        Pipeline {
+            alerts: observation.alerts.clone(),
+            saw_tree_update: !observation.updates.is_empty(),
+            action,
+            phase,
+            json,
+        }
+    }
+
+    fn daemon_step(event: &Event, blocked: bool) -> Pipeline {
+        let mut tree = ProcTree::new();
+        let observation = interpret(&mut tree, &Policy::builtin(), event, EmitMode::Default);
+        finish(event, &observation, blocked)
+    }
+
+    #[test]
+    fn pipeline_matches_daemon_order() {
+        let open = open_path(b"/home/a/.ssh/config");
+        let mut tree = ProcTree::new();
+        let observation = interpret(&mut tree, &Policy::builtin(), &open, EmitMode::Default);
+        assert!(!observation.updates.is_empty());
+        assert_eq!(observation.alerts, vec!["sensitive_path"]);
+
+        let killed = finish(&open, &observation, true);
+        let alerted = finish(&open, &observation, false);
+        assert!(killed.saw_tree_update);
+        assert_eq!(killed.alerts, vec!["sensitive_path"]);
+        assert_eq!(alerted.alerts, vec!["sensitive_path"]);
+        assert_eq!(killed.action, Some(EnforceAction::Terminate));
+        assert_eq!(alerted.action, Some(EnforceAction::Terminate));
+        assert_eq!(killed.phase, StatusPhase::Blocked);
+        assert_ne!(killed.phase, StatusPhase::Alert);
+        assert_eq!(alerted.phase, StatusPhase::Alert);
+        assert_eq!(killed.json, alerted.json);
+        assert!(killed.json.contains("\"v\":2"));
+        let parsed: serde_json::Value = serde_json::from_str(&killed.json).unwrap();
+        assert_eq!(parsed["v"].as_u64(), Some(2));
+        assert!(
+            parsed
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.contains("enforce"))
+        );
+
+        let metadata = daemon_step(&connect_v4([169, 254, 169, 254], 80), false);
+        assert_eq!(metadata.alerts, vec!["metadata_endpoint"]);
+        assert_eq!(metadata.action, None);
+        assert_eq!(metadata.phase, StatusPhase::Alert);
+
+        let unusual = daemon_step(&connect_v4([127, 0, 0, 1], 4444), false);
+        assert_eq!(unusual.alerts, vec!["unusual_connect"]);
+        assert_eq!(unusual.action, None);
+        assert_eq!(unusual.phase, StatusPhase::Watching);
+
+        let discard = daemon_step(&connect_v4([127, 0, 0, 1], 9), false);
+        assert!(discard.alerts.is_empty());
+        assert_eq!(discard.action, None);
+        assert_eq!(discard.phase, StatusPhase::Watching);
+
+        let fork = daemon_step(&fork_event(), false);
+        assert!(fork.alerts.is_empty());
+        assert_eq!(fork.action, None);
+        assert_eq!(fork.phase, StatusPhase::Watching);
+    }
+}

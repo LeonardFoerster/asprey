@@ -1,0 +1,760 @@
+//! asprey daemon: attach the probes, follow an agent process tree, log events.
+//!
+//! Asprey's prototype binary. JSON events go to stdout (or `--log-file`).
+//! Detections, tree updates, and counters go to stderr. `--status` draws one
+//! line on `/dev/tty`.
+
+mod load;
+mod status_out;
+
+use std::io::{self, BufWriter, Write};
+use std::os::fd::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::process;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use asprey_common::{TrackedProc, kind_name};
+use asprey_core::{
+    BOOT_CONFIG_PATH, EmitMode, EnforceGate, FlagSet, INTEREST_NOISE, Policy, PolicySource,
+    ProcSnapshot,
+    ProcTree, ReconcilePlan, SeedEdit, Selector, Severity, StatusEvent, StatusTracker, TrackedSeed,
+    TreeUpdate, enforce_gate, enforcement_action, event_from_bytes, include_known_agents,
+    installed_agents, interpret, known_agent_ids, list_briefs, parse_config, parse_proc_stat,
+    plan_reconcile, plan_sync_seed, read_info, read_install_entries, resolve, select_tree,
+    task_dir, to_json_line, validate_trace_formats,
+};
+use aya::maps::MapError;
+use clap::Parser;
+
+use crate::status_out::{StatusLogger, StatusOut, StatusRefresh};
+
+use crate::load::{Probe, sum_counters};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "asprey",
+    version,
+    about = "Asprey: observe file, process, and network activity of an AI coding agent"
+)]
+struct Opt {
+    /// Thread-group id to follow. Repeatable.
+    #[arg(long = "pid")]
+    pids: Vec<u32>,
+
+    /// Match `/proc/<pid>/comm` or the executable basename. Repeatable.
+    #[arg(long = "name")]
+    names: Vec<String>,
+
+    /// Match when `/proc/<pid>/cgroup` contains this text. Repeatable.
+    #[arg(long = "cgroup")]
+    cgroups: Vec<String>,
+
+    /// Also follow the built-in agent catalog. Off unless set.
+    #[arg(long)]
+    auto: bool,
+
+    /// JSON policy file. Replaces the built-in rules.
+    #[arg(long)]
+    policy: Option<PathBuf>,
+
+    /// Append JSON events to this file instead of stdout.
+    #[arg(long)]
+    log_file: Option<PathBuf>,
+
+    /// Log only events that raise a policy alert.
+    #[arg(long)]
+    alerts_only: bool,
+
+    /// Also log noisy opens (libraries, /proc, /sys, /dev). Hidden by default.
+    #[arg(long)]
+    all_events: bool,
+
+    /// How often to rescan `/proc`, in milliseconds.
+    #[arg(long)]
+    discover_ms: Option<u64>,
+
+    /// How often to print counters on stderr, in milliseconds. 0 disables them.
+    #[arg(long)]
+    stats_ms: Option<u64>,
+
+    /// Draw a one-line status on the controlling terminal.
+    #[arg(long)]
+    status: bool,
+
+    /// How often to refresh the status clock, in milliseconds.
+    #[arg(long)]
+    status_ms: Option<u64>,
+
+    /// Quiet time before the status returns to idle, in milliseconds.
+    #[arg(long)]
+    status_idle_ms: Option<u64>,
+
+    /// How long an alert reason stays on the status line, in milliseconds.
+    #[arg(long)]
+    status_hold_ms: Option<u64>,
+
+    /// Terminate a process that opens, execs, or connects to a sensitive path.
+    /// Off unless set. A failed kill leaves that event as an alert.
+    #[arg(long)]
+    enforce: bool,
+}
+
+fn flag_set(opt: &Opt) -> FlagSet {
+    FlagSet {
+        selector_present: opt.auto
+            || !opt.pids.is_empty()
+            || !opt.names.is_empty()
+            || !opt.cgroups.is_empty(),
+        pids: opt.pids.clone(),
+        names: opt.names.clone(),
+        cgroups: opt.cgroups.clone(),
+        auto: opt.auto,
+        enforce: opt.enforce,
+        status: opt.status,
+        alerts_only: opt.alerts_only,
+        all_events: opt.all_events,
+        log_file: opt.log_file.clone(),
+        policy_path: opt.policy.clone(),
+        discover_ms: opt.discover_ms,
+        stats_ms: opt.stats_ms,
+        status_ms: opt.status_ms,
+        status_idle_ms: opt.status_idle_ms,
+        status_hold_ms: opt.status_hold_ms,
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    let opt = Opt::parse();
+    let flags = flag_set(&opt);
+    // A selector flag is a one-off run and skips the boot file, including
+    // when that file would turn enforcement on.
+    let file = if flags.selector_present {
+        None
+    } else {
+        let text = std::fs::read_to_string(BOOT_CONFIG_PATH).map_err(|err| {
+            anyhow::anyhow!(
+                "read {BOOT_CONFIG_PATH}: {err}. The boot file is required when no --pid, --name, --cgroup, or --auto flag is set. Refusing to attach"
+            )
+        })?;
+        Some(parse_config(&text).map_err(|err| {
+            anyhow::anyhow!("parse {BOOT_CONFIG_PATH}: {err}. Refusing to attach")
+        })?)
+    };
+    let run = resolve(file, flags).map_err(anyhow::Error::msg)?;
+    let mut selector = Selector {
+        pids: run.pids.clone(),
+        names: run.names.clone(),
+        cgroups: run.cgroups.clone(),
+        ..Selector::default()
+    };
+    if run.auto {
+        include_known_agents(&mut selector);
+    }
+    // Open the tty before the logger so a missing terminal fails before
+    // attach, and so log lines can clear the status row they share with it.
+    let status = if run.status {
+        let out = StatusOut::open().map_err(|err| {
+            anyhow::anyhow!("open /dev/tty: {err}; --status needs a controlling terminal")
+        })?;
+        let shared = Arc::new(Mutex::new(out));
+        StatusLogger::install(Arc::clone(&shared))?;
+        Some(shared)
+    } else {
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
+            .target(env_logger::Target::Stderr)
+            .init();
+        None
+    };
+    let discover_every = Duration::from_millis(run.discover_ms.max(200));
+    let stats_every = (run.stats_ms > 0).then(|| Duration::from_millis(run.stats_ms));
+    let status_refresh_ms = run.status_ms.max(50);
+    let status_idle_ms = run.status_idle_ms.max(200);
+    let status_hold_ms = run.status_hold_ms.max(200);
+    let ring_wait_ms = if run.status {
+        i32::try_from(status_refresh_ms.min(200)).unwrap_or(200)
+    } else {
+        200
+    };
+    let emit_mode = run.emit;
+
+    let policy = match &run.policy {
+        PolicySource::Path(path) => Policy::load(path).map_err(anyhow::Error::msg)?,
+        PolicySource::Inline(policy) => policy.clone(),
+        PolicySource::Builtin => Policy::builtin(),
+    };
+    log::info!(
+        "policy components={} basenames={} exec_names={} metadata_addrs={} unusual_ports={} emit_mode={}",
+        policy.sensitive_components.len(),
+        policy.sensitive_basenames.len(),
+        policy.alert_exec_basenames.len(),
+        policy.metadata_addrs.len(),
+        policy.unusual_ports.len(),
+        emit_mode_name(emit_mode)
+    );
+    if status.is_some() {
+        log::info!(
+            "status tty idle_ms={status_idle_ms} hold_ms={status_hold_ms} refresh_ms={status_refresh_ms}"
+        );
+    }
+    log::info!(
+        "enforce={}",
+        if run.enforce {
+            "terminate class=sensitive_path"
+        } else {
+            "off"
+        }
+    );
+    if run.auto {
+        log::info!("auto agents={}", known_agent_ids());
+    }
+    log_installed_agents();
+
+    ensure_trace_layout()?;
+    let mut probe = load::load()?;
+    let mut tree = ProcTree::new();
+    let enforce = run.enforce;
+    let mut output = EventOut::open(run.log_file.as_deref())?;
+    let our_pid = process::id();
+    let running = Arc::new(AtomicBool::new(true));
+    {
+        let running = Arc::clone(&running);
+        ctrlc::set_handler(move || running.store(false, Ordering::SeqCst))?;
+    }
+
+    let proc_root = Path::new("/proc");
+    sync_targets(&mut probe, &mut tree, proc_root, &selector, our_pid)?;
+
+    let mut next_discover = Instant::now() + discover_every;
+    let mut next_stats = stats_every.map(|every| Instant::now() + every);
+    let mut metrics = Metrics::default();
+    let mut tracker = status.as_ref().map(|_| {
+        StatusTracker::new(
+            Duration::from_millis(status_idle_ms),
+            Duration::from_millis(status_hold_ms),
+        )
+    });
+    let mut status_refresh = status
+        .as_ref()
+        .map(|_| StatusRefresh::new(Duration::from_millis(status_refresh_ms)));
+    log::info!("attached; watching for agent activity");
+    if tree.is_empty() {
+        log::warn!("no process matched the selector yet; rescanning");
+    }
+    let finish_status = FinishStatus(status.as_deref());
+    touch_status(&mut tracker, &mut status_refresh, status.as_deref(), false);
+
+    while running.load(Ordering::SeqCst) {
+        let mut drained = false;
+        // Copy each record out of the ring before touching `TRACKED`. The
+        // ring item borrows `probe`, and enforcement reads the map on that
+        // same probe.
+        loop {
+            let record = {
+                let Some(item) = probe.events.next() else {
+                    break;
+                };
+                match event_from_bytes(&item) {
+                    Some(event) => Ok(event),
+                    None => Err(item.len()),
+                }
+            };
+            drained = true;
+            let event = match record {
+                Ok(event) => event,
+                Err(len) => {
+                    metrics.malformed = metrics.malformed.wrapping_add(1);
+                    log::warn!("dropped a short ring-buffer record ({len} bytes)");
+                    continue;
+                }
+            };
+            {
+                metrics.received = metrics.received.wrapping_add(1);
+                let observation = interpret(&mut tree, &policy, &event, emit_mode);
+                log_updates(&observation.updates);
+                // Enforcement decision point. The probes are sys_enter
+                // tracepoints, so they cannot fail the syscall. `--enforce`
+                // terminates the offending thread group here, after policy
+                // has classified the path. If the signal cannot be applied,
+                // the event stays an ordinary alert and the reason is logged.
+                let blocked = if enforce && enforcement_action(&observation.alerts).is_some() {
+                    match terminate_group(&mut probe, proc_root, event.pid, our_pid) {
+                        Ok(()) => {
+                            metrics.enforced = metrics.enforced.wrapping_add(1);
+                            log::warn!(
+                                "enforced action=kill signal=KILL pid={} tid={} ppid={} comm={} target={} ancestors={}",
+                                event.pid,
+                                event.tid,
+                                event.ppid,
+                                flat(&observation.comm),
+                                flat(&observation.target),
+                                flat(&observation.ancestors)
+                            );
+                            true
+                        }
+                        Err(reason) => {
+                            log::warn!(
+                                "enforced fallback=alert-only reason={} pid={} tid={} ppid={} comm={} target={} ancestors={}",
+                                flat(&reason),
+                                event.pid,
+                                event.tid,
+                                event.ppid,
+                                flat(&observation.comm),
+                                flat(&observation.target),
+                                flat(&observation.ancestors)
+                            );
+                            false
+                        }
+                    }
+                } else {
+                    false
+                };
+                if let Some(tracker) = tracker.as_mut() {
+                    tracker.observe(
+                        Instant::now(),
+                        StatusEvent {
+                            kind: event.kind,
+                            access: observation.access,
+                            target: &observation.target,
+                            comm: &observation.comm,
+                            noise: observation.interest == INTEREST_NOISE,
+                            severity: observation.severity,
+                            alerts: &observation.alerts,
+                            blocked,
+                        },
+                    );
+                }
+                touch_status(&mut tracker, &mut status_refresh, status.as_deref(), true);
+                if !observation.alerts.is_empty() {
+                    match observation.severity {
+                        Some(Severity::High) => {
+                            metrics.alerts_high = metrics.alerts_high.wrapping_add(1);
+                        }
+                        Some(Severity::Medium) => {
+                            metrics.alerts_medium = metrics.alerts_medium.wrapping_add(1);
+                        }
+                        None => {}
+                    }
+                    log::warn!(
+                        "detection severity={} alerts={} action={} access={} pid={} ppid={} comm={} target={} ancestors={}",
+                        observation.severity.map(Severity::as_str).unwrap_or("none"),
+                        observation.alerts.join(","),
+                        kind_name(event.kind),
+                        observation.access,
+                        event.pid,
+                        event.ppid,
+                        flat(&observation.comm),
+                        flat(&observation.target),
+                        flat(&observation.ancestors)
+                    );
+                }
+                if observation.emit {
+                    metrics.logged = metrics.logged.wrapping_add(1);
+                    if let Err(err) =
+                        output.write_line(&to_json_line(&event, &observation), status.as_deref())
+                    {
+                        if err.kind() == io::ErrorKind::BrokenPipe {
+                            log::info!("event log closed; stopping");
+                            running.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                } else {
+                    metrics.suppressed = metrics.suppressed.wrapping_add(1);
+                }
+            }
+        }
+
+        if Instant::now() >= next_discover {
+            sync_targets(&mut probe, &mut tree, proc_root, &selector, our_pid)?;
+            next_discover = Instant::now() + discover_every;
+        }
+        if let Some(due) = next_stats
+            && Instant::now() >= due
+        {
+            print_stats(&probe, &tree, &metrics);
+            next_stats = stats_every.map(|every| Instant::now() + every);
+        }
+
+        touch_status(&mut tracker, &mut status_refresh, status.as_deref(), false);
+        if !running.load(Ordering::SeqCst) {
+            break;
+        }
+        if !drained {
+            wait_for_ring(probe.events.as_raw_fd(), ring_wait_ms);
+        }
+    }
+
+    drop(finish_status);
+    print_stats(&probe, &tree, &metrics);
+    log::info!("detaching");
+    Ok(())
+}
+
+/// Ends the status row on drop, including when the loop returns an error.
+struct FinishStatus<'a>(Option<&'a Mutex<StatusOut>>);
+
+impl Drop for FinishStatus<'_> {
+    fn drop(&mut self) {
+        if let Some(out) = self.0 {
+            out.lock().unwrap_or_else(|err| err.into_inner()).finish();
+        }
+    }
+}
+
+fn touch_status(
+    tracker: &mut Option<StatusTracker>,
+    refresh: &mut Option<StatusRefresh>,
+    out: Option<&Mutex<StatusOut>>,
+    from_event: bool,
+) {
+    let (Some(tracker), Some(refresh), Some(out)) = (tracker.as_mut(), refresh.as_mut(), out)
+    else {
+        return;
+    };
+    if from_event {
+        refresh.on_event(tracker, out);
+    } else {
+        refresh.on_tick(tracker, out);
+    }
+}
+
+fn emit_mode_name(mode: EmitMode) -> &'static str {
+    match mode {
+        EmitMode::Default => "default",
+        EmitMode::All => "all",
+        EmitMode::AlertsOnly => "alerts-only",
+    }
+}
+
+fn sync_targets(
+    probe: &mut Probe,
+    tree: &mut ProcTree,
+    proc_root: &Path,
+    selector: &Selector,
+    our_pid: u32,
+) -> anyhow::Result<()> {
+    reconcile(probe, tree, proc_root)?;
+    let briefs = list_briefs(proc_root);
+    for seed in select_tree(&briefs, selector, our_pid) {
+        if sync_seed(&mut probe.tracked, tree, &seed)? {
+            log::info!(
+                "tree track pid={} ppid={} root={} comm={} exe={}",
+                seed.pid,
+                seed.ppid,
+                seed.root_pid,
+                flat(&seed.comm),
+                flat(&seed.exe_base)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn reconcile(probe: &mut Probe, tree: &mut ProcTree, proc_root: &Path) -> anyhow::Result<()> {
+    let mut keys = Vec::new();
+    for key in probe.tracked.keys() {
+        keys.push(key?);
+    }
+    for pid in keys {
+        let Ok(existing) = probe.tracked.get(&pid, 0) else {
+            continue;
+        };
+        // Non-leader threads have no `/proc/<tid>` directory. The fork
+        // probe stored the parent's tgid as `ppid`, so the thread is at
+        // `/proc/<ppid>/task/<tid>`. Deleting those keys here would drop
+        // threads the leader-id fallback does not cover once the leader exits.
+        let seen = match task_dir(proc_root, pid, existing.ppid) {
+            None => ProcSnapshot::Absent,
+            Some(dir) => match read_info(&dir, pid) {
+                Some(info) => ProcSnapshot::Live {
+                    starttime: info.starttime,
+                },
+                None => ProcSnapshot::Unreadable,
+            },
+        };
+        match plan_reconcile(existing, seen) {
+            ReconcilePlan::RemoveGone => {
+                let _ = probe.tracked.remove(&pid);
+                // The task is gone from `/proc`. Stamp death with the monotonic
+                // clock the probes use, so a reused pid's later events still
+                // compare as a new life.
+                log_updates(&tree.observe_exit(
+                    mono_ns(),
+                    pid,
+                    existing.ppid,
+                    existing.root_tgid,
+                    "",
+                ));
+            }
+            ReconcilePlan::Keep => {}
+            ReconcilePlan::Stamp(edit) => {
+                probe.tracked.insert(pid, TrackedProc::from(edit), 0)?;
+            }
+            ReconcilePlan::RemoveReused => {
+                let _ = probe.tracked.remove(&pid);
+                log_updates(&tree.discard(pid));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns true when the pid was newly inserted or replaced after reuse.
+fn sync_seed(
+    tracked: &mut aya::maps::HashMap<aya::maps::MapData, u32, TrackedProc>,
+    tree: &mut ProcTree,
+    seed: &TrackedSeed,
+) -> anyhow::Result<bool> {
+    let existing = match tracked.get(&seed.pid, 0) {
+        Ok(value) => Some(value),
+        Err(MapError::KeyNotFound) => None,
+        Err(err) => return Err(err.into()),
+    };
+    let plan = plan_sync_seed(existing, seed);
+    if let SeedEdit::Write(edit) = plan.edit {
+        tracked.insert(seed.pid, TrackedProc::from(edit), 0)?;
+    }
+    if plan.discard {
+        log_updates(&tree.discard(seed.pid));
+    }
+    // Always refresh. A fork event names the child with the parent's comm
+    // until exec; the next scan replaces that with `/proc/<pid>/comm`.
+    log_updates(&remember_tree(tree, seed));
+    Ok(plan.fresh)
+}
+
+fn remember_tree(tree: &mut ProcTree, seed: &TrackedSeed) -> Vec<TreeUpdate> {
+    // Roots have no syscall path yet; the basename is the best label.
+    // Children keep an exec path recorded earlier. `/proc` only knows the
+    // basename, and a later scan must not replace `/usr/bin/git` with `git`.
+    let exe = if seed.root_pid == seed.pid {
+        seed.exe_base.as_str()
+    } else {
+        ""
+    };
+    tree.note_task(seed.pid, seed.ppid, seed.root_pid, &seed.comm, exe)
+}
+
+/// Send `SIGKILL` to the thread group that touched a sensitive path.
+/// Returns the reason enforcement was not applied.
+fn terminate_group(
+    probe: &mut Probe,
+    proc_root: &Path,
+    pid: u32,
+    our_pid: u32,
+) -> Result<(), String> {
+    let expected = match probe.tracked.get(&pid, 0) {
+        Ok(info) => info.starttime,
+        Err(_) => 0,
+    };
+    let live = live_starttime(proc_root, pid);
+    if let EnforceGate::Skip(reason) = enforce_gate(pid, our_pid, expected, live) {
+        return Err(reason.to_string());
+    }
+    let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    if rc != 0 {
+        return Err(format!("kill: {}", io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+fn live_starttime(proc_root: &Path, pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    parse_proc_stat(&stat).map(|(_, starttime)| starttime)
+}
+
+#[derive(Default)]
+struct Metrics {
+    received: u64,
+    malformed: u64,
+    logged: u64,
+    suppressed: u64,
+    alerts_high: u64,
+    alerts_medium: u64,
+    enforced: u64,
+}
+
+fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
+    match sum_counters(&probe.stats) {
+        Ok(counters) => log::info!(
+            "events_received={} events_logged={} events_suppressed={} events_malformed={} alerts_high={} alerts_medium={} events_enforced={} tracked_tasks={} tree_nodes={} tree_alive={} emitted={} dropped={} map_full={}",
+            metrics.received,
+            metrics.logged,
+            metrics.suppressed,
+            metrics.malformed,
+            metrics.alerts_high,
+            metrics.alerts_medium,
+            metrics.enforced,
+            probe.tracked.keys().filter(|key| key.is_ok()).count(),
+            tree.len(),
+            tree.alive_len(),
+            counters.emitted,
+            counters.dropped,
+            counters.map_full
+        ),
+        Err(err) => log::warn!("stats read failed: {err}"),
+    }
+}
+
+fn log_updates(updates: &[TreeUpdate]) {
+    for update in updates {
+        match update {
+            TreeUpdate::Fork {
+                pid,
+                ppid,
+                root_pid,
+                comm,
+            } => log::info!(
+                "tree fork pid={pid} ppid={ppid} root={root_pid} comm={}",
+                flat(comm)
+            ),
+            TreeUpdate::Exec {
+                pid,
+                ppid,
+                root_pid,
+                comm,
+                exe,
+            } => log::info!(
+                "tree exec pid={pid} ppid={ppid} root={root_pid} comm={} exe={}",
+                flat(comm),
+                flat(exe)
+            ),
+            TreeUpdate::Exit { pid } => log::info!("tree exit pid={pid}"),
+            TreeUpdate::Reparent {
+                pid,
+                lineage_ppid,
+                current_ppid,
+            } => log::info!(
+                "tree reparent pid={pid} lineage_ppid={lineage_ppid} current_ppid={current_ppid}"
+            ),
+            TreeUpdate::Reuse { pid } => log::info!("tree reuse pid={pid}"),
+            TreeUpdate::Comm { pid, comm } => {
+                log::info!("tree comm pid={pid} comm={}", flat(comm));
+            }
+            TreeUpdate::Seen {
+                pid,
+                ppid,
+                root_pid,
+                comm,
+            } => log::debug!(
+                "tree seen pid={pid} ppid={ppid} root={root_pid} comm={}",
+                flat(comm)
+            ),
+            TreeUpdate::Pruned { pid } => log::debug!("tree prune pid={pid}"),
+        }
+    }
+}
+
+fn log_installed_agents() {
+    let mut entries = Vec::new();
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            entries.extend(read_install_entries(&dir));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            entries.extend(read_install_entries(&Path::new(&home).join(".local/bin")));
+        }
+    }
+    for agent in installed_agents(&entries) {
+        log::info!("agent installed id={} path={}", agent.id, flat(&agent.path));
+    }
+}
+
+fn flat(text: &str) -> String {
+    text.chars()
+        .map(|ch| if ch.is_whitespace() { '_' } else { ch })
+        .collect()
+}
+
+fn mono_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
+}
+
+fn ensure_trace_layout() -> anyhow::Result<()> {
+    let fork = read_trace_format("events/sched/sched_process_fork/format")?;
+    let sys_enter = read_trace_format("events/syscalls/sys_enter_openat/format")?;
+    validate_trace_formats(&fork, &sys_enter).map_err(anyhow::Error::msg)
+}
+
+fn read_trace_format(relative: &str) -> anyhow::Result<String> {
+    let mut last_err = None;
+    for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+        let path = Path::new(root).join(relative);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => return Ok(text),
+            Err(err) => last_err = Some((path, err)),
+        }
+    }
+    let (path, err) = last_err.expect("at least one tracefs root was tried");
+    anyhow::bail!(
+        "read {}: {err}. asprey checks tracepoint field offsets before it attaches, and that file is root-readable",
+        path.display()
+    )
+}
+
+fn wait_for_ring(fd: i32, timeout_ms: i32) {
+    let mut pollfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    unsafe {
+        libc::poll(&mut pollfd, 1, timeout_ms);
+    }
+}
+
+struct EventOut {
+    inner: BufWriter<Box<dyn Write>>,
+}
+
+impl EventOut {
+    fn open(path: Option<&Path>) -> io::Result<Self> {
+        let inner: Box<dyn Write> = if let Some(path) = path {
+            Box::new(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)?,
+            )
+        } else {
+            Box::new(io::stdout())
+        };
+        Ok(Self {
+            inner: BufWriter::new(inner),
+        })
+    }
+
+    fn write_line(&mut self, line: &str, status: Option<&Mutex<StatusOut>>) -> io::Result<()> {
+        if let Some(status) = status {
+            let mut guard = status.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.shares_stdout() {
+                guard.suspend();
+                let result = write_record(&mut self.inner, line);
+                guard.repaint();
+                return result;
+            }
+        }
+        write_record(&mut self.inner, line)
+    }
+}
+
+fn write_record(out: &mut BufWriter<Box<dyn Write>>, line: &str) -> io::Result<()> {
+    out.write_all(line.as_bytes())?;
+    out.write_all(b"\n")?;
+    out.flush()
+}

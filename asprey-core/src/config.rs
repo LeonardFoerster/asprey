@@ -1,0 +1,412 @@
+//! Boot file and the choice between that file and the command line.
+//!
+//! A start with no selector flag reads [`BOOT_CONFIG_PATH`]. A start that
+//! already passes `--pid`, `--name`, `--cgroup`, or `--auto` ignores the
+//! file, so a one-off command keeps today's defaults. Bool flags can only
+//! force a value on. Timer flags are `Option` so an omitted flag does not
+//! replace a number from the file.
+
+use std::path::PathBuf;
+
+use serde::Deserialize;
+
+use crate::observe::EmitMode;
+use crate::policy::Policy;
+
+/// Path the daemon reads when the command line has no selector flag.
+pub const BOOT_CONFIG_PATH: &str = "/etc/asprey/config.yml";
+
+const DEFAULT_DISCOVER_MS: u64 = 1000;
+const DEFAULT_STATS_MS: u64 = 5000;
+const DEFAULT_STATUS_MS: u64 = 200;
+const DEFAULT_STATUS_IDLE_MS: u64 = 2000;
+const DEFAULT_STATUS_HOLD_MS: u64 = 5000;
+
+/// One parsed boot file. Omitted keys take the defaults below, not the
+/// built-in policy lists. A present `policy` section replaces those lists.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    #[serde(default)]
+    pub auto: bool,
+    #[serde(default)]
+    pub pid: Vec<u32>,
+    #[serde(default)]
+    pub name: Vec<String>,
+    #[serde(default)]
+    pub cgroup: Vec<String>,
+    #[serde(default)]
+    pub alerts_only: bool,
+    #[serde(default)]
+    pub all_events: bool,
+    #[serde(default)]
+    pub enforce: bool,
+    #[serde(default)]
+    pub status: bool,
+    #[serde(default)]
+    pub log_file: Option<PathBuf>,
+    #[serde(default)]
+    pub discover_ms: Option<u64>,
+    #[serde(default)]
+    pub stats_ms: Option<u64>,
+    #[serde(default)]
+    pub status_ms: Option<u64>,
+    #[serde(default)]
+    pub status_idle_ms: Option<u64>,
+    #[serde(default)]
+    pub status_hold_ms: Option<u64>,
+    #[serde(default)]
+    pub policy: Option<Policy>,
+}
+
+/// Flags that were actually passed. Absent bools are false. Absent timers
+/// are `None`, which means "use the file, or the historical default".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FlagSet {
+    pub selector_present: bool,
+    pub pids: Vec<u32>,
+    pub names: Vec<String>,
+    pub cgroups: Vec<String>,
+    pub auto: bool,
+    pub enforce: bool,
+    pub status: bool,
+    pub alerts_only: bool,
+    pub all_events: bool,
+    pub log_file: Option<PathBuf>,
+    pub policy_path: Option<PathBuf>,
+    pub discover_ms: Option<u64>,
+    pub stats_ms: Option<u64>,
+    pub status_ms: Option<u64>,
+    pub status_idle_ms: Option<u64>,
+    pub status_hold_ms: Option<u64>,
+}
+
+/// Where the policy lists come from after flags and the file are combined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PolicySource {
+    Builtin,
+    Inline(Policy),
+    Path(PathBuf),
+}
+
+/// The run the daemon should start. Timer floors are applied by the daemon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRun {
+    pub pids: Vec<u32>,
+    pub names: Vec<String>,
+    pub cgroups: Vec<String>,
+    pub auto: bool,
+    pub enforce: bool,
+    pub status: bool,
+    pub emit: EmitMode,
+    pub log_file: Option<PathBuf>,
+    pub policy: PolicySource,
+    pub discover_ms: u64,
+    pub stats_ms: u64,
+    pub status_ms: u64,
+    pub status_idle_ms: u64,
+    pub status_hold_ms: u64,
+}
+
+pub fn parse_config(text: &str) -> Result<FileConfig, String> {
+    serde_saphyr::from_str(text).map_err(|err| err.to_string())
+}
+
+pub fn resolve(file: Option<FileConfig>, flags: FlagSet) -> Result<ResolvedRun, String> {
+    if flags.selector_present {
+        return finish(false, flags_only(flags));
+    }
+    let file = file.ok_or_else(|| {
+        format!(
+            "boot config {BOOT_CONFIG_PATH} is required when no --pid, --name, --cgroup, or --auto flag is set. Refusing to attach"
+        )
+    })?;
+    finish(true, from_file(file, flags))
+}
+
+fn flags_only(flags: FlagSet) -> ResolvedRun {
+    ResolvedRun {
+        pids: flags.pids,
+        names: flags.names,
+        cgroups: flags.cgroups,
+        auto: flags.auto,
+        enforce: flags.enforce,
+        status: flags.status,
+        emit: emit_mode(flags.alerts_only, flags.all_events),
+        log_file: flags.log_file,
+        policy: policy_source(None, flags.policy_path),
+        discover_ms: flags.discover_ms.unwrap_or(DEFAULT_DISCOVER_MS),
+        stats_ms: flags.stats_ms.unwrap_or(DEFAULT_STATS_MS),
+        status_ms: flags.status_ms.unwrap_or(DEFAULT_STATUS_MS),
+        status_idle_ms: flags.status_idle_ms.unwrap_or(DEFAULT_STATUS_IDLE_MS),
+        status_hold_ms: flags.status_hold_ms.unwrap_or(DEFAULT_STATUS_HOLD_MS),
+    }
+}
+
+fn from_file(file: FileConfig, flags: FlagSet) -> ResolvedRun {
+    let (alerts_only, all_events) = if flags.alerts_only || flags.all_events {
+        (flags.alerts_only, flags.all_events)
+    } else {
+        (file.alerts_only, file.all_events)
+    };
+    ResolvedRun {
+        pids: if flags.pids.is_empty() {
+            file.pid
+        } else {
+            flags.pids
+        },
+        names: if flags.names.is_empty() {
+            file.name
+        } else {
+            flags.names
+        },
+        cgroups: if flags.cgroups.is_empty() {
+            file.cgroup
+        } else {
+            flags.cgroups
+        },
+        auto: flags.auto || file.auto,
+        enforce: flags.enforce || file.enforce,
+        status: flags.status || file.status,
+        emit: emit_mode(alerts_only, all_events),
+        log_file: flags.log_file.or(file.log_file),
+        policy: policy_source(file.policy, flags.policy_path),
+        discover_ms: flags
+            .discover_ms
+            .or(file.discover_ms)
+            .unwrap_or(DEFAULT_DISCOVER_MS),
+        stats_ms: flags.stats_ms.or(file.stats_ms).unwrap_or(DEFAULT_STATS_MS),
+        status_ms: flags
+            .status_ms
+            .or(file.status_ms)
+            .unwrap_or(DEFAULT_STATUS_MS),
+        status_idle_ms: flags
+            .status_idle_ms
+            .or(file.status_idle_ms)
+            .unwrap_or(DEFAULT_STATUS_IDLE_MS),
+        status_hold_ms: flags
+            .status_hold_ms
+            .or(file.status_hold_ms)
+            .unwrap_or(DEFAULT_STATUS_HOLD_MS),
+    }
+}
+
+fn finish(from_file: bool, run: ResolvedRun) -> Result<ResolvedRun, String> {
+    if run.pids.contains(&0) {
+        return Err("--pid 0 is not a process".to_string());
+    }
+    if run.names.iter().any(|name| name.is_empty())
+        || run.cgroups.iter().any(|cgroup| cgroup.is_empty())
+    {
+        return Err("--name and --cgroup values must be non-empty".to_string());
+    }
+    if run.pids.is_empty() && run.names.is_empty() && run.cgroups.is_empty() && !run.auto {
+        if from_file {
+            return Err("config selector is empty; set auto, pid, name, or cgroup".to_string());
+        }
+        return Err("pass at least one of --pid, --name, --cgroup, or --auto".to_string());
+    }
+    Ok(run)
+}
+
+fn emit_mode(alerts_only: bool, all_events: bool) -> EmitMode {
+    if alerts_only {
+        EmitMode::AlertsOnly
+    } else if all_events {
+        EmitMode::All
+    } else {
+        EmitMode::Default
+    }
+}
+
+fn policy_source(inline: Option<Policy>, path: Option<PathBuf>) -> PolicySource {
+    if let Some(path) = path {
+        return PolicySource::Path(path);
+    }
+    match inline {
+        Some(policy) => PolicySource::Inline(policy),
+        None => PolicySource::Builtin,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+
+    use asprey_common::KIND_OPEN;
+
+    use super::*;
+    use crate::policy::ALERT_SENSITIVE_PATH;
+
+    fn shipped_text() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../configs/config.yml");
+        fs::read_to_string(path).expect("configs/config.yml")
+    }
+
+    fn selector_flags() -> FlagSet {
+        FlagSet {
+            selector_present: true,
+            pids: vec![10],
+            ..FlagSet::default()
+        }
+    }
+
+    #[test]
+    fn shipped_file_follows_the_catalog_and_enforces() {
+        let config = parse_config(&shipped_text()).unwrap();
+        assert!(config.auto);
+        assert!(config.alerts_only);
+        assert!(config.enforce);
+        assert_eq!(
+            config.log_file.as_deref(),
+            Some(Path::new("/var/log/asprey/events.json"))
+        );
+        assert!(config.policy.is_none());
+        assert!(!config.status);
+        let run = resolve(Some(config), FlagSet::default()).unwrap();
+        assert!(run.auto);
+        assert!(run.enforce);
+        assert_eq!(run.emit, EmitMode::AlertsOnly);
+        assert!(matches!(run.policy, PolicySource::Builtin));
+    }
+
+    #[test]
+    fn unknown_key_is_rejected() {
+        let err = parse_config("auto: true\nextra: 1\n").unwrap_err();
+        assert!(err.contains("extra"), "{err}");
+    }
+
+    #[test]
+    fn policy_section_replaces_and_does_not_merge() {
+        let text = "auto: true\npolicy:\n  sensitive_basenames: [only-this]\n";
+        let config = parse_config(text).unwrap();
+        let inline = config.policy.clone().unwrap();
+        assert_eq!(inline.sensitive_basenames, vec!["only-this".to_string()]);
+        assert!(inline.sensitive_components.is_empty());
+        assert_ne!(inline, Policy::builtin());
+        let run = resolve(Some(config), FlagSet::default()).unwrap();
+        match run.policy {
+            PolicySource::Inline(policy) => {
+                assert!(!policy.path_is_sensitive_for_test("/home/a/.ssh/config"));
+            }
+            other => panic!("expected inline policy, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn omitted_policy_means_builtin() {
+        let run = resolve(
+            Some(parse_config("auto: true\n").unwrap()),
+            FlagSet::default(),
+        )
+        .unwrap();
+        assert_eq!(run.policy, PolicySource::Builtin);
+    }
+
+    #[test]
+    fn empty_selector_fails() {
+        let err = resolve(Some(parse_config("{}\n").unwrap()), FlagSet::default()).unwrap_err();
+        assert!(err.contains("config selector is empty"), "{err}");
+        let err = resolve(None, FlagSet::default()).unwrap_err();
+        assert!(err.contains(BOOT_CONFIG_PATH), "{err}");
+        assert!(err.contains("Refusing to attach"), "{err}");
+    }
+
+    #[test]
+    fn selector_flag_ignores_a_file_that_enforces() {
+        let file = parse_config(&shipped_text()).unwrap();
+        let run = resolve(Some(file), selector_flags()).unwrap();
+        assert!(!run.enforce);
+        assert!(!run.auto);
+        assert_eq!(run.pids, vec![10]);
+        assert_eq!(run.emit, EmitMode::Default);
+        assert!(run.log_file.is_none());
+        assert_eq!(run.policy, PolicySource::Builtin);
+    }
+
+    #[test]
+    fn file_enforce_stays_on_without_the_flag() {
+        let run = resolve(
+            Some(parse_config(&shipped_text()).unwrap()),
+            FlagSet::default(),
+        )
+        .unwrap();
+        assert!(run.enforce);
+    }
+
+    #[test]
+    fn explicit_log_path_overrides_the_file() {
+        let mut flags = FlagSet::default();
+        flags.log_file = Some(PathBuf::from("/tmp/asprey.json"));
+        let run = resolve(Some(parse_config(&shipped_text()).unwrap()), flags).unwrap();
+        assert_eq!(run.log_file.unwrap(), PathBuf::from("/tmp/asprey.json"));
+    }
+
+    #[test]
+    fn timer_default_does_not_clobber_the_file() {
+        let text = "auto: true\ndiscover_ms: 250\nstats_ms: 0\n";
+        let run = resolve(Some(parse_config(text).unwrap()), FlagSet::default()).unwrap();
+        assert_eq!(run.discover_ms, 250);
+        assert_eq!(run.stats_ms, 0);
+        let mut flags = FlagSet::default();
+        flags.discover_ms = Some(400);
+        let run = resolve(Some(parse_config(text).unwrap()), flags).unwrap();
+        assert_eq!(run.discover_ms, 400);
+    }
+
+    #[test]
+    fn alerts_only_beats_all_events() {
+        let text = "auto: true\nalerts_only: true\nall_events: true\n";
+        let run = resolve(Some(parse_config(text).unwrap()), FlagSet::default()).unwrap();
+        assert_eq!(run.emit, EmitMode::AlertsOnly);
+
+        let mut flags = FlagSet::default();
+        flags.all_events = true;
+        let file = parse_config("auto: true\nalerts_only: true\n").unwrap();
+        let run = resolve(Some(file), flags).unwrap();
+        assert_eq!(run.emit, EmitMode::All);
+
+        let mut flags = FlagSet::default();
+        flags.alerts_only = true;
+        flags.all_events = true;
+        let run = resolve(Some(parse_config("auto: true\n").unwrap()), flags).unwrap();
+        assert_eq!(run.emit, EmitMode::AlertsOnly);
+    }
+
+    #[test]
+    fn policy_path_flag_overrides_an_inline_section() {
+        let text = "auto: true\npolicy:\n  sensitive_basenames: [only-this]\n";
+        let mut flags = FlagSet::default();
+        flags.policy_path = Some(PathBuf::from("/tmp/policy.json"));
+        let run = resolve(Some(parse_config(text).unwrap()), flags).unwrap();
+        assert_eq!(
+            run.policy,
+            PolicySource::Path(PathBuf::from("/tmp/policy.json"))
+        );
+    }
+
+    #[test]
+    fn pid_zero_and_empty_name_fail() {
+        let err = resolve(
+            Some(parse_config("pid: [0]\nauto: true\n").unwrap()),
+            FlagSet::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("--pid 0"), "{err}");
+        let err = resolve(
+            Some(parse_config("name: [\"\"]\n").unwrap()),
+            FlagSet::default(),
+        )
+        .unwrap_err();
+        assert!(err.contains("non-empty"), "{err}");
+    }
+
+    impl Policy {
+        fn path_is_sensitive_for_test(&self, path: &str) -> bool {
+            self.alerts(KIND_OPEN, path)
+                .iter()
+                .any(|alert| alert.code == ALERT_SENSITIVE_PATH)
+        }
+    }
+}

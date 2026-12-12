@@ -1,0 +1,133 @@
+//! Shared plain-old-data records for the eBPF programs and the daemon.
+//!
+//! Every type here is `repr(C)`, has no pointers, and has no padding. The
+//! size and field offsets are asserted so a kernel write and a userspace
+//! read cannot drift apart silently.
+
+#![no_std]
+
+/// Task comm, including the trailing NUL. Matches `TASK_COMM_LEN`.
+pub const COMM_LEN: usize = 16;
+
+/// Bytes of path or sockaddr copied into an event. Kept small so one event
+/// fits in the 512-byte eBPF stack together with a short scratch buffer.
+pub const TARGET_LEN: usize = 200;
+
+/// Cap on tracked thread ids. One entry per task in the agent tree.
+pub const MAX_TRACKED: u32 = 16_384;
+
+/// Ring buffer capacity. Must be a multiple of the page size.
+pub const RING_BUF_BYTES: u32 = 256 * 1024;
+
+pub const KIND_FORK: u32 = 1;
+pub const KIND_EXEC: u32 = 2;
+pub const KIND_EXIT: u32 = 3;
+pub const KIND_OPEN: u32 = 4;
+pub const KIND_CONNECT: u32 = 5;
+
+/// `sched_process_fork` field `child_pid` when comm is a `__string`
+/// (`__data_loc`), which is the layout on this kernel. The fixed record is
+/// 8-byte `trace_entry`, then parent comm loc, parent pid, child comm loc,
+/// child pid. Userspace compares the tracefs format file to these constants
+/// and refuses to attach if they differ. This is not CO-RE.
+pub const FORK_CHILD_PID_OFF: usize = 20;
+pub const FORK_CHILD_PID_SIZE: usize = 4;
+
+/// First per-syscall argument on x86_64. The record is an 8-byte `trace_entry`,
+/// a 4-byte `nr`, then padding, so argument 0 is at byte 16. `sys_enter_openat`
+/// names the slots (`filename` at 24, `flags` at 32). It has no field called `args`.
+pub const SYSCALL_ARGS_OFF: usize = 16;
+/// Six argument slots starting at `SYSCALL_ARGS_OFF`. Not one format-file field.
+pub const SYSCALL_ARGS_SIZE: usize = 48;
+
+pub const fn kind_name(kind: u32) -> &'static str {
+    match kind {
+        KIND_FORK => "fork",
+        KIND_EXEC => "exec",
+        KIND_EXIT => "exit",
+        KIND_OPEN => "open",
+        KIND_CONNECT => "connect",
+        _ => "other",
+    }
+}
+
+/// One observation shipped from the kernel. 256 bytes, 8-byte aligned.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Event {
+    pub ts_ns: u64,
+    pub pid: u32,
+    pub tid: u32,
+    pub ppid: u32,
+    pub root_pid: u32,
+    pub uid: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub aux: u32,
+    pub comm: [u8; COMM_LEN],
+    pub target: [u8; TARGET_LEN],
+}
+
+impl Default for Event {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Event {
+    pub const fn new() -> Self {
+        Self {
+            ts_ns: 0,
+            pid: 0,
+            tid: 0,
+            ppid: 0,
+            root_pid: 0,
+            uid: 0,
+            kind: 0,
+            flags: 0,
+            aux: 0,
+            comm: [0; COMM_LEN],
+            target: [0; TARGET_LEN],
+        }
+    }
+}
+
+/// Value stored in the `TRACKED` map. Keyed by thread id.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TrackedProc {
+    /// Thread-group id of the agent this task belongs to.
+    pub root_tgid: u32,
+    /// Parent thread-group id recorded at fork. Zero for a root inserted
+    /// before its parent was known.
+    pub ppid: u32,
+    /// `/proc/<pid>/stat` starttime. Zero until userspace fills it in.
+    /// Used to detect pid reuse.
+    pub starttime: u64,
+}
+
+/// Per-CPU counters. Userspace sums them.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Counters {
+    pub emitted: u64,
+    pub dropped: u64,
+    pub map_full: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<Event>() == 256);
+const _: () = assert!(core::mem::align_of::<Event>() == 8);
+const _: () = assert!(core::mem::offset_of!(Event, comm) == 40);
+const _: () = assert!(core::mem::offset_of!(Event, target) == 56);
+const _: () = assert!(core::mem::size_of::<TrackedProc>() == 16);
+const _: () = assert!(core::mem::align_of::<TrackedProc>() == 8);
+const _: () = assert!(core::mem::size_of::<Counters>() == 24);
+
+// Safety: these types are repr(C), contain only integers and byte arrays,
+// and the asserts above pin their layout. Any bit pattern is a valid value.
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for Event {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for TrackedProc {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for Counters {}

@@ -1,0 +1,16 @@
+[package]
+name = "asprey-ebpf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+asprey-common = { path = "../asprey-common" }
+aya-ebpf = { workspace = true }
+
+[build-dependencies]
+which = { workspace = true }
+
+[[bin]]
+name = "asprey"
+path = "src/main.rs"

@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = ["asprey", "asprey-common", "asprey-core", "asprey-ebpf"]
+default-members = ["asprey", "asprey-common", "asprey-core"]
+
+[workspace.package]
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+
+[workspace.dependencies]
+aya = { version = "0.14.0", default-features = false }
+aya-build = { version = "0.2.0", default-features = false }
+aya-ebpf = { version = "0.2.1", default-features = false }
+
+anyhow = { version = "1", default-features = false }
+cargo_metadata = { version = "0.23.0", default-features = false }
+clap = { version = "4.5.20", features = ["derive"] }
+ctrlc = "3.4"
+env_logger = "0.11.5"
+libc = "0.2.159"
+log = "0.4.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+which = { version = "6.0.0", default-features = false }
+
+[profile.release]
+panic = "abort"
+
+# The eBPF object needs debug info so the loader can read BTF. aya-build
+# always compiles this package with `--release`.
+[profile.release.package.asprey-ebpf]
+debug = 2
+codegen-units = 1
+strip = false

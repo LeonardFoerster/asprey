@@ -1,0 +1,25 @@
+[package]
+name = "asprey"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+asprey-common = { path = "../asprey-common", features = ["user"] }
+asprey-core = { path = "../asprey-core" }
+anyhow = { workspace = true, default-features = true }
+aya = { workspace = true }
+clap = { workspace = true }
+ctrlc = { workspace = true }
+env_logger = { workspace = true }
+libc = { workspace = true }
+log = { workspace = true }
+
+[build-dependencies]
+anyhow = { workspace = true, default-features = true }
+aya-build = { workspace = true }
+cargo_metadata = { workspace = true }
+
+[[bin]]
+name = "asprey"
+path = "src/main.rs"
