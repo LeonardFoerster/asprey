@@ -867,6 +867,15 @@ fn classify(record: &Record<'_>) -> Report {
         report.fields.signal = field(&message, "signal").into();
         report.fields.ids = ids_of(&message);
         report.fields.lineage = field(&message, "ancestors").into();
+        report.fields.cwd = field(&message, "cwd").into();
+        if kind == ReportKind::Denied {
+            let rule = field(&message, "rule");
+            report.fields.result = if rule.is_empty() {
+                "EPERM".to_string()
+            } else {
+                format!("EPERM {rule}")
+            };
+        }
     }
     report
 }

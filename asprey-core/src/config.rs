@@ -15,7 +15,7 @@ use asprey_common::{DENY_KEY_LEN, MAX_DENY_COMPONENTS};
 
 use crate::observe::EmitMode;
 use crate::policy::Policy;
-use crate::rules::ComponentRule;
+use crate::rules::{ComponentRule, FileRule, MAX_FILE_RULES, RuleAction};
 
 /// Path the daemon reads when the command line has no selector flag.
 pub const BOOT_CONFIG_PATH: &str = "/etc/asprey/config.yml";
@@ -68,6 +68,10 @@ pub struct FileConfig {
     /// does not fall back to the built-in component names.
     #[serde(default)]
     pub rules: Vec<ComponentRule>,
+    /// Userspace path or basename. Omitted or empty matches nothing.
+    /// `deny` is rejected: only `rules` fill the kernel map.
+    #[serde(default)]
+    pub files: Vec<FileRule>,
 }
 
 /// Flags that were actually passed. Absent bools are false. Absent timers
@@ -114,6 +118,8 @@ pub struct ResolvedRun {
     pub policy: PolicySource,
     /// Boot-file rules, or empty when a selector flag ignored the file.
     pub rules: Vec<ComponentRule>,
+    /// Boot-file file list, or empty when a selector flag ignored the file.
+    pub files: Vec<FileRule>,
     pub discover_ms: u64,
     pub stats_ms: u64,
     pub status_ms: u64,
@@ -132,6 +138,7 @@ pub struct LoadedBoot {
 pub fn parse_config(text: &str) -> Result<FileConfig, String> {
     let config = serde_saphyr::from_str::<FileConfig>(text).map_err(|err| err.to_string())?;
     validate_rules(&config.rules)?;
+    validate_files(&config.files)?;
     Ok(config)
 }
 
@@ -179,6 +186,7 @@ fn flags_only(flags: FlagSet) -> ResolvedRun {
         log_file: flags.log_file,
         policy: policy_source(None, flags.policy_path),
         rules: Vec::new(),
+        files: Vec::new(),
         discover_ms: flags.discover_ms.unwrap_or(DEFAULT_DISCOVER_MS),
         stats_ms: flags.stats_ms.unwrap_or(DEFAULT_STATS_MS),
         status_ms: flags.status_ms.unwrap_or(DEFAULT_STATUS_MS),
@@ -216,6 +224,7 @@ fn from_file(file: FileConfig, flags: FlagSet) -> ResolvedRun {
         log_file: flags.log_file.or(file.log_file),
         policy: policy_source(file.policy, flags.policy_path),
         rules: file.rules,
+        files: file.files,
         discover_ms: flags
             .discover_ms
             .or(file.discover_ms)
@@ -262,6 +271,36 @@ fn emit_mode(alerts_only: bool, all_events: bool) -> EmitMode {
     } else {
         EmitMode::Default
     }
+}
+
+fn validate_files(files: &[FileRule]) -> Result<(), String> {
+    if files.len() > MAX_FILE_RULES {
+        return Err(format!(
+            "files list has {} entries; the cap is {MAX_FILE_RULES}",
+            files.len()
+        ));
+    }
+    for (index, file) in files.iter().enumerate() {
+        if file.path.is_empty() {
+            return Err("file path \"\" is empty".to_string());
+        }
+        if file.path == "." || file.path == ".." {
+            return Err(format!("file path \"{}\" is not a file", file.path));
+        }
+        if file.action == RuleAction::Deny {
+            return Err(format!(
+                "file path \"{}\" cannot deny; deny is a component rule",
+                file.path
+            ));
+        }
+        if files[..index]
+            .iter()
+            .any(|earlier| earlier.path == file.path)
+        {
+            return Err(format!("duplicate file path \"{}\"", file.path));
+        }
+    }
+    Ok(())
 }
 
 fn validate_rules(rules: &[ComponentRule]) -> Result<(), String> {
@@ -360,6 +399,7 @@ mod tests {
             ".password-store",
             ".secrets",
         ];
+        assert!(config.files.is_empty());
         assert_eq!(config.rules.len(), paths.len());
         for (rule, path) in config.rules.iter().zip(paths) {
             assert_eq!(rule.path, path);
@@ -464,6 +504,37 @@ rules:
     }
 
     #[test]
+    fn files_list_accepts_dozens_and_rejects_deny() {
+        let mut text = String::from("auto: true\nfiles:\n");
+        for index in 0..40 {
+            text.push_str(&format!("  - path: /home/a/file{index}\n    action: log\n"));
+        }
+        let config = parse_config(&text).unwrap();
+        assert_eq!(config.files.len(), 40);
+        let run = resolve(Some(config), selector_flags()).unwrap();
+        assert!(run.files.is_empty());
+
+        let mut over = String::from("auto: true\nfiles:\n");
+        for index in 0..=MAX_FILE_RULES {
+            over.push_str(&format!("  - path: /home/a/f{index}\n    action: log\n"));
+        }
+        let err = parse_config(&over).unwrap_err();
+        assert!(err.contains("256"), "{err}");
+
+        let err = parse_config(
+            "auto: true\nfiles:\n  - path: /home/a/.ssh/id_ed25519\n    action: deny\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("deny is a component rule"), "{err}");
+
+        let err = parse_config(
+            "auto: true\nfiles:\n  - path: /home/a/x\n    action: log\n  - path: /home/a/x\n    action: kill\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("duplicate"), "{err}");
+    }
+
+    #[test]
     fn policy_components_do_not_become_rules() {
         let text = "\
 auto: true
@@ -477,7 +548,7 @@ rules:
         assert!(config.rules.iter().all(|rule| rule.path != ".ssh"));
         let run = resolve(Some(config), FlagSet::default()).unwrap();
         assert_eq!(
-            resolve_action("/home/a/.ssh/config", &run.rules, false, true),
+            resolve_action("/home/a/.ssh/config", &run.rules, false),
             None
         );
         match run.policy {

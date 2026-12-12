@@ -24,7 +24,7 @@ With no selector flag, Asprey reads `/etc/asprey/config.yml`. A missing file use
 | `--status-ms <N>` | `200` | During a burst, how often a watching detail may be redrawn, in milliseconds. Values below 50 are raised to 50. With `--status`, the ring poll is `min(effective N, 200)` instead of 200. |
 | `--status-idle-ms <N>` | `2000` | Quiet time before the line returns to idle. Values below 200 are raised to 200. |
 | `--status-hold-ms <N>` | `5000` | How long an alert or blocked reason stays on the line. Values below 200 are raised to 200. |
-| `--enforce` | off on a flag-only run | On a flag-only run, send `SIGKILL` on a built-in `sensitive_path` hit. A boot-file `kill` rule signals without this flag. `deny` is only available when the boot file was read. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
+| `--enforce` | off on a flag-only run | Log `enforce=on`. A `kill` rule sends `SIGKILL`. A built-in `sensitive_path` stays an alert. `deny` is only available when the boot file was read. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
 
 Passing none of `--pid`, `--name`, `--cgroup`, and `--auto` reads `/etc/asprey/config.yml` before `/dev/tty` is opened. A missing file uses the example and later logs `config source=example`. An unreadable file exits with `read /etc/asprey/config.yml: …` and `Refusing to attach`. An invalid file exits with `parse /etc/asprey/config.yml: …` and `Refusing to attach`. Neither of those attaches. `--status` with no controlling terminal exits with `open /dev/tty: …; --status needs a controlling terminal` and does not attach.
 
@@ -60,13 +60,28 @@ rules:
     action: deny
 ```
 
-That follows the built-in catalog, appends alert JSON to the log file, and denies those nine components inside the syscall. `enforce: true` still kills a built-in `sensitive_path` that is not one of those components, such as `id_ed25519`. Stderr goes to the systemd journal when the service runs. `--status` is omitted, so the service does not open `/dev/tty`. A file that omits `rules` matches no component. It does not fall back to the built-in nine. Do not copy this file to `/etc/asprey/config.yml` until a root start has attached the deny hooks.
+That follows the agents file, appends alert JSON to the log file, and denies those nine components inside the syscall. A built-in `sensitive_path` that is not one of those components, such as `id_ed25519`, stays an alert. Stderr goes to the systemd journal when the service runs. `--status` is omitted, so the service does not open `/dev/tty`. A file that omits `rules` matches no component. It does not fall back to the built-in nine. Do not copy this file to `/etc/asprey/config.yml` until a root start has attached the deny hooks.
+
+`files` is a second list. Each entry is `path` and `action`. `action` is `log` or `kill`. `deny` is rejected, because deny is a component rule and the kernel map holds component names only. A path that contains `/` matches that syscall string exactly. A path with no `/` matches the final component, compared whole. `..` in a longer path is matched as text. Empty, `.`, `..`, a duplicate path, and a 257th entry refuse to attach. The cap is 256. Omitted or empty matches nothing. Startup logs `file path=… action=…` after the component rules. A selector flag leaves this list empty.
+
+`/etc/asprey/agents.json` is who a boot run with `auto: true` follows. A missing file is filled from the compiled catalog binaries found on `PATH` and `$HOME/.local/bin`, then written. A later install of one of those binaries appends a row. Rows already in the file, including `enabled: false` and a custom id such as `cursor`, are left as written. An invalid file refuses to attach. A write failure is logged and the in-memory list is used. `--auto` on the command line does not open this file.
+
+```json
+{
+  "agents": [
+    {"id": "claude-code", "names": ["claude"], "exe_prefixes": [], "enabled": true},
+    {"id": "cursor", "names": ["cursor", "cursor-agent"], "exe_prefixes": [], "enabled": true}
+  ]
+}
+```
+
+`id` is a label. `names` are exact `comm` or executable basenames. `exe_prefixes` is an optional basename prefix. `enabled` defaults to true. An empty id, a duplicate id, a row with no name and no prefix, and an unknown key refuse to attach.
 
 Omitted rule lists mean the built-in policy. A `policy:` section uses the same field names as `policies/default.json` and replaces those lists. It does not merge. Unknown keys fail the parse. `pid`, `name`, and `cgroup` are lists. `pid: [0]` and an empty name or cgroup are rejected. A file with no selector exits with `config selector is empty; set auto, pid, name, or cgroup`.
 
 An explicit flag overrides that one setting from the file. Bool flags can only force a value on. `--discover-ms` and the other timers override the file only when you pass them. Omitted timers keep 1000, 5000, 200, 2000, and 5000, then the same floors as a flag-only run. If both `alerts_only` and `all_events` are set, alerts-only wins.
 
-`packaging/asprey.service` is a root system service. `ExecStart` is `/usr/local/bin/asprey` with no flags. `LogsDirectory=asprey` creates `/var/log/asprey` before start. Enabling the service is a separate step. It starts a daemon that will kill a process:
+`packaging/asprey.service` is a root system service. `ExecStart` is `/usr/local/bin/asprey` with no flags. `LogsDirectory=asprey` creates `/var/log/asprey` before start. Enabling the service is a separate step. The unit starts a daemon that reads the boot file and denies the nine components:
 
 ```bash
 sudo install -d /etc/asprey /usr/local/bin
@@ -77,7 +92,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now asprey
 ```
 
-`systemctl status asprey` and `journalctl -u asprey` should show `enforce=terminate class=sensitive_path` and `auto agents=claude-code,agy,codex,grok`.
+`systemctl status asprey` and `journalctl -u asprey` should show `enforce=on` and `auto agents=` followed by the enabled ids in `/etc/asprey/agents.json`, in file order. A missing file is seeded from catalog binaries found on `PATH` and `$HOME/.local/bin`.
 
 ## Examples
 
@@ -160,7 +175,7 @@ JSON stays `"v": 2` and gains no field for the kill or the denial. A component m
 
 A boot file may list `rules`. Each entry is `path` and `action`. `path` is one whole component, at most 31 bytes, with no slash. `action` is `deny`, `kill`, or `log`. `deny` beats `kill`, and `kill` beats `log`. Unknown keys, an unknown action, a duplicate path, an empty path, `.`, `..`, a slash, or a name longer than 31 bytes refuse to attach. The list holds at most 64 entries. The shipped file denies `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, and `.secrets`.
 
-`deny` returns `EPERM` from `lsm_file_open`, `lsm_bprm_check`, or `lsm_sk_connect` when the task is in `TRACKED` and a dentry name or a unix path component is in `DENY_COMP`. The process stays up. The ring record was already emitted at `sys_enter`. The daemon logs `denied action=deny errno=EPERM` with the same pid, tid, ppid, comm, target, and ancestors fields as the `enforced` line, then the `detection` line. It does not call `terminate_group`. `events_enforced` does not increase. With `--status`, the row is `BLOCKED`. A kernel whose `/sys/kernel/security/lsm` has no `bpf`, or a deny program that fails to load, refuses to attach. A file whose rules are only `kill` and `log` does not require BPF LSM. A flag-only run never denies. `scripts/smoke.sh` is a flag run.
+`deny` returns `EPERM` from `lsm_file_open`, `lsm_bprm_check`, or `lsm_sk_connect` when the task is in `TRACKED` and a dentry name or a unix path component is in `DENY_COMP`. The process stays up. The ring record was already emitted at `sys_enter`. The daemon logs `denied action=deny errno=EPERM` with `rule=` set to the winning component, then the same pid, tid, ppid, comm, target, and ancestors fields as the `enforced` line, then the `detection` line. When the root's `/proc/<pid>/cwd` was read, those three lines also include `cwd=`. The JSON line does not. It does not call `terminate_group`. `events_enforced` does not increase. With `--status`, the row is `BLOCKED`. A kernel whose `/sys/kernel/security/lsm` has no `bpf`, or a deny program that fails to load, refuses to attach. A file whose rules are only `kill` and `log` does not require BPF LSM. A flag-only run never denies. `scripts/smoke.sh` is a flag run.
 
 `kill` and `log` do not fail the syscall. The decision runs in the daemon after `interpret`.
 
@@ -170,17 +185,18 @@ A boot file may list `rules`. Each entry is `path` and `action`. `path` is one w
 sudo ./target/release/asprey --pid <agent-pid> --log-file /tmp/asprey.json --status --enforce
 ```
 
-Startup always logs one info line. With the flag it is `enforce=terminate class=sensitive_path`. Without it, it is `enforce=off`. That line is written after the policy line and before the tracefs check, so a later attach failure still printed it. With `--status`, the `status tty` line sits between those two. Nothing about enforcement is loaded into the kernel. There is no second policy file.
+Startup always logs one info line. With the flag it is `enforce=on`. Without it, it is `enforce=off`. That line is written after the policy line and before the tracefs check, so a later attach failure still printed it. With `--status`, the `status tty` line sits between those two. Nothing about enforcement is loaded into the kernel. There is no second policy file. `enforce=on` does not by itself send a signal.
 
 ### What the first version terminates
 
-The daemon calls `kill(pid, SIGKILL)` on the thread-group id in the event (`pid`, not `tid`) when the resolved action is `kill`. The whole thread group is signaled. A component `kill` does not consult `--enforce`. A built-in `sensitive_path` from a basename, prefix, suffix, or component path is `kill` only when `enforce` is on, and `log` when it is off:
+The daemon calls `kill(pid, SIGKILL)` on the thread-group id in the event (`pid`, not `tid`) when the resolved action is `kill`. The whole thread group is signaled. Only a rule whose action is `kill` resolves to that. A built-in `sensitive_path` from a basename, prefix, suffix, or component path is `log`:
 
 | Event | Terminated |
 | --- | --- |
-| `open` of a credential-like path | yes |
-| `exec` of a credential-like path, including one that also has `unexpected_exec` | yes |
-| unix `connect` whose path is credential-like | yes |
+| `open`, `exec`, or unix `connect` matched by a `kill` rule | yes |
+| `open` of a credential-like path with no `kill` rule | no |
+| `exec` of a credential-like path, including one that also has `unexpected_exec`, with no `kill` rule | no |
+| unix `connect` whose path is credential-like, with no `kill` rule | no |
 | `metadata_endpoint` | no |
 | `unexpected_exec` alone, such as `nc` | no |
 | `unusual_connect` | no |
@@ -229,7 +245,7 @@ Starttime comes from the `TRACKED` entry keyed by the thread-group id. If that k
 The unit tests do not need root:
 
 ```bash
-cargo test -p asprey-core builtin_alerts_terminate
+cargo test -p asprey-core builtin_sensitive_does_not_terminate
 cargo test -p asprey-core gate_refuses
 cargo test -p asprey-core enforced_sensitive
 cargo test -p asprey-core blocked_wording
@@ -463,7 +479,7 @@ enforce=off
 attached; watching for agent activity
 ```
 
-`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `terminate class=sensitive_path` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key, and those lines come before `attached`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A `deny` logs `denied action=deny errno=EPERM` at warn, before the `detection` line, and does not increment `events_enforced`. A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged. Each boot-file rule logs `rule path=… action=…` after the `enforce` line and before the tracefs check. On a boot-file run the policy line's `components` count is 0, because that list was cleared and the rules are the component source.
+`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `on` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key, and those lines come before `attached`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A `deny` logs `denied action=deny errno=EPERM` at warn, before the `detection` line, and does not increment `events_enforced`. A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged. Each boot-file rule logs `rule path=… action=…` after the `enforce` line and before the tracefs check. On a boot-file run the policy line's `components` count is 0, because that list was cleared and the rules are the component source.
 
 ### Counters
 

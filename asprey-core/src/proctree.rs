@@ -35,6 +35,8 @@ pub struct TaskNode {
     pub died_ns: u64,
     /// Parent currently reported by `/proc` when it differs from [`Self::ppid`].
     pub reparent_ppid: u32,
+    /// Session directory. Set on the root from `/proc/<pid>/cwd`. Empty on a child.
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -117,6 +119,23 @@ impl ProcTree {
         self.nodes.get(&pid)
     }
 
+    /// Session directory recorded for the root. Empty when that node is missing.
+    pub fn session_cwd(&self, root_pid: u32) -> &str {
+        self.nodes
+            .get(&root_pid)
+            .map(|node| node.cwd.as_str())
+            .unwrap_or("")
+    }
+
+    /// Store the session directory on a root. A child pid is left unchanged.
+    pub fn set_session_cwd(&mut self, pid: u32, cwd: &str) {
+        if let Some(node) = self.nodes.get_mut(&pid)
+            && node.root_pid == pid
+        {
+            node.cwd = cwd.to_string();
+        }
+    }
+
     pub fn upsert_root(&mut self, pid: u32, ppid: u32, comm: &str, exe: &str) -> Vec<TreeUpdate> {
         self.nodes.insert(
             pid,
@@ -130,6 +149,7 @@ impl ProcTree {
                 born_ns: 0,
                 died_ns: 0,
                 reparent_ppid: 0,
+                cwd: String::new(),
             },
         );
         let mut updates = vec![TreeUpdate::Fork {
@@ -331,6 +351,7 @@ impl ProcTree {
                         born_ns: 0,
                         died_ns: ts_ns,
                         reparent_ppid: 0,
+                        cwd: String::new(),
                     },
                 );
                 let mut updates = vec![TreeUpdate::Exit { pid }];
@@ -568,6 +589,7 @@ impl ProcTree {
                 born_ns: ts_ns,
                 died_ns: 0,
                 reparent_ppid: 0,
+                cwd: String::new(),
             },
         );
         let update = match reason {
@@ -810,5 +832,18 @@ mod tests {
         assert!(tree.get(3).is_some());
         assert!(tree.get(4).is_some());
         assert_eq!(tree.ancestry(4), "1:agent/2:grand/3:parent/4:child");
+    }
+
+    #[test]
+    fn session_cwd_stays_on_the_root_when_a_child_is_recorded() {
+        let mut tree = ProcTree::new();
+        tree.note_task(10, 1, 10, "claude", "claude");
+        tree.set_session_cwd(10, "/home/a/work/app");
+        tree.note_task(11, 10, 10, "bash", "");
+        tree.set_session_cwd(11, "/tmp");
+        assert_eq!(tree.session_cwd(10), "/home/a/work/app");
+        assert!(tree.session_cwd(11).is_empty());
+        tree.set_session_cwd(10, "/home/a/work/other");
+        assert_eq!(tree.session_cwd(10), "/home/a/work/other");
     }
 }

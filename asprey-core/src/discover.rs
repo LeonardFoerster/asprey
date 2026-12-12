@@ -18,6 +18,8 @@ pub struct ProcInfo {
     pub comm: String,
     pub exe_base: String,
     pub cgroup: String,
+    /// `read_link` of `cwd`. Empty when the link is missing or not UTF-8.
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,6 +30,8 @@ pub struct TrackedSeed {
     pub starttime: u64,
     pub comm: String,
     pub exe_base: String,
+    /// Session directory copied from the task. The tree keeps the root's value.
+    pub cwd: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -145,6 +149,10 @@ pub fn read_info(dir: &Path, pid: u32) -> Option<ProcInfo> {
         })
         .unwrap_or_default();
     let cgroup = fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
+    let cwd = fs::read_link(dir.join("cwd"))
+        .ok()
+        .and_then(|path| path.to_str().map(str::to_string))
+        .unwrap_or_default();
     Some(ProcInfo {
         pid,
         ppid,
@@ -152,6 +160,7 @@ pub fn read_info(dir: &Path, pid: u32) -> Option<ProcInfo> {
         comm: comm.trim().to_string(),
         exe_base,
         cgroup,
+        cwd,
     })
 }
 
@@ -177,6 +186,7 @@ pub fn select_tree(procs: &[ProcInfo], selector: &Selector, skip_pid: u32) -> Ve
             starttime: proc.starttime,
             comm: proc.comm.clone(),
             exe_base: proc.exe_base.clone(),
+            cwd: proc.cwd.clone(),
         });
     }
     seeds.sort_by_key(|seed| seed.pid);
@@ -215,7 +225,28 @@ mod tests {
             comm: comm.to_string(),
             exe_base: comm.to_string(),
             cgroup: "0::/user.slice/session.scope\n".to_string(),
+            cwd: String::new(),
         }
+    }
+
+    #[test]
+    fn read_info_follows_one_cwd_symlink_and_misses_quietly() {
+        let dir = std::env::temp_dir().join(format!("asprey-cwd-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("comm"), "claude\n").unwrap();
+        fs::write(
+            dir.join("stat"),
+            "10 (claude) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1000 0\n",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/home/a/work/app", dir.join("cwd")).unwrap();
+        let info = read_info(&dir, 10).unwrap();
+        assert_eq!(info.cwd, "/home/a/work/app");
+        fs::remove_file(dir.join("cwd")).unwrap();
+        let missing = read_info(&dir, 10).unwrap();
+        assert!(missing.cwd.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

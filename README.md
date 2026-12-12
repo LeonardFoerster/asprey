@@ -6,7 +6,7 @@
 
 **Asprey** is a low-overhead Linux runtime monitor for AI coding agents. Built in Rust with [Aya](https://aya-rs.dev/) eBPF, it attaches to kernel tracepoints, tracks an agent and its full descendant process tree, records process executions, file opens, and outbound network connections, evaluates them against a userspace security policy, and emits structured JSON telemetry.
 
-A selector-flag run **observes and logs** unless `--enforce` is set. A start with no selector flag follows [`configs/example.yml`](configs/example.yml), or `/etc/asprey/config.yml` when that file is present. Both set `enforce: true` and nine component rules with `action: deny`. A tracked open, exec, or unix connect whose dentry or socket path contains one of those components returns `EPERM` from a BPF LSM hook. Other `sensitive_path` hits, such as `id_ed25519`, are still `SIGKILL`. A selector-flag run cannot deny. Asprey does not rewrite syscall arguments.
+A selector-flag run **observes and logs**. A start with no selector flag follows [`configs/example.yml`](configs/example.yml), or `/etc/asprey/config.yml` when that file is present. Both set nine component rules with `action: deny`. A tracked open, exec, or unix connect whose dentry or socket path contains one of those components returns `EPERM` from a BPF LSM hook. Other `sensitive_path` hits, such as `id_ed25519`, stay alerts. A rule whose action is `kill` sends `SIGKILL`. A selector-flag run cannot deny. Asprey does not rewrite syscall arguments.
 
 ---
 
@@ -50,7 +50,7 @@ Version `0.1.0` (prototype):
 - **Userspace policy & lineage:** Evaluates credential-like paths, cloud metadata IP addresses, unusual network-tool execs, and unusual destination ports in userspace, while maintaining an in-memory process tree to report root-first `ancestors` chains.
 - **Structured outputs:** Emits one JSON object per line (`v: 2`) to `stdout` or `--log-file`, operational logs and periodic counters to `stderr`, and an optional live single-row status indicator (`--status`) on `/dev/tty`. A terminal stderr at least 16 rows and 56 columns draws that activity in one frame instead of scrolling records.
 - **Component rules:** A boot-file run matches one path component to `deny`, `kill`, or `log`. The shipped file denies `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, and `.secrets` inside the syscall.
-- **Optional enforcement (`--enforce`):** Terminates a thread group with `SIGKILL` when the resolved action is `kill`, guarded by fail-safe PID and start-time checks. On a flag-only run that is a built-in `sensitive_path` hit. `deny` does not signal.
+- **Optional enforcement (`--enforce`):** Logs `enforce=on`. A rule whose action is `kill` terminates the thread group with `SIGKILL`, guarded by fail-safe PID and start-time checks. A built-in `sensitive_path` stays an alert. `deny` does not signal.
 - **Boot configuration:** Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. A missing file follows the compiled [`configs/example.yml`](configs/example.yml). [`configs/config.yml`](configs/config.yml) is the same run, copied into place for [`packaging/asprey.service`](packaging/asprey.service). An older file with no `rules` key matches no component.
 
 ---
@@ -143,7 +143,7 @@ Stop cleanly with `Ctrl-C` (`SIGINT`), which finishes the status row, prints fin
 
 ### Running as a Systemd Service
 
-Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. When that file is missing, the daemon follows [`configs/example.yml`](configs/example.yml), which is compiled into the binary. The example enables catalog auto-discovery, `--alerts-only`, `--enforce`, and logs JSON events to `/var/log/asprey/events.json`:
+Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. When that file is missing, the daemon follows [`configs/example.yml`](configs/example.yml), which is compiled into the binary. The example enables `auto`, which on a boot run follows `/etc/asprey/agents.json` (seeded from the compiled catalog when the file is missing), `--alerts-only`, `enforce: true`, and logs JSON events to `/var/log/asprey/events.json`:
 
 ```yaml
 auto: true
@@ -171,7 +171,7 @@ rules:
     action: deny
 ```
 
-`path` is one whole component. Those nine names are denied inside the syscall. `enforce: true` still sends `SIGKILL` for a built-in credential path that is not one of those components, such as `id_ed25519` or `/etc/shadow`. A machine file that omits `rules` matches no component. Do not install this file until the deny hooks attach on that kernel.
+`path` is one whole component. Those nine names are denied inside the syscall. A built-in credential path that is not one of those components, such as `id_ed25519` or `/etc/shadow`, stays an alert. A machine file that omits `rules` matches no component. Do not install this file until the deny hooks attach on that kernel.
 
 Install the binary, config, and [`packaging/asprey.service`](packaging/asprey.service):
 
@@ -221,7 +221,7 @@ At startup with `--auto`, Asprey also scans `PATH` and `$HOME/.local/bin` and lo
 | `--status-ms <N>` | `200` | Minimum redraw interval for `WATCHING` detail updates in ms (floor `50`). |
 | `--status-idle-ms <N>` | `2000` | Quiet duration before returning to `IDLE` in ms (floor `200`). |
 | `--status-hold-ms <N>` | `5000` | Hold duration for `ALERT` and `BLOCKED` reasons in ms (floor `200`). |
-| `--enforce` | off (flag run) | On a flag-only run, send `SIGKILL` on a built-in `sensitive_path` hit. A boot-file `kill` rule does not need this flag. `deny` is not available on a flag-only run. |
+| `--enforce` | off (flag run) | Log `enforce=on`. A `kill` rule sends `SIGKILL`. A built-in `sensitive_path` stays an alert. `deny` is not available on a flag-only run. |
 
 ---
 
@@ -263,7 +263,7 @@ In the default emit mode, `open` events are classified as `noise` and suppressed
 Enforcement is **off** on flag-based runs unless `--enforce` is passed. The example and the shipped boot file set `enforce: true` and deny the nine credential components.
 
 - **`deny`:** The LSM hook returns `EPERM`. The process stays up. Stderr logs `denied action=deny errno=EPERM`, then the `detection` line. `events_enforced` does not increase. The status row is `BLOCKED`.
-- **`kill`:** `SIGKILL` the thread group after the ring record. A component rule does this whether or not `enforce` is set. A built-in `sensitive_path` that is not a component rule does this only when `enforce` is on. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations.
+- **`kill`:** `SIGKILL` the thread group after the ring record. Only a rule whose action is `kill` does this. A built-in `sensitive_path` stays an alert. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations.
 - **`log`:** The call finishes. Stderr gets the `detection` line. High severity is `ALERT`.
 - **How it works:** After `interpret` classifies the event in userspace, `terminate_group` calls `kill(pid, SIGKILL)` on the event's thread-group ID (`pid`).
 - **Fail-safe gating (`enforce_gate`):** Before signaling, Asprey refuses to kill PID `0`, PID `1`, or its own PID, and verifies that a non-zero `TRACKED` `starttime` still matches `/proc/<pid>/stat` to guard against PID reuse. If gated or if `kill` fails, Asprey logs `enforced fallback=alert-only reason=…` on `stderr` and leaves the event as an `ALERT`.

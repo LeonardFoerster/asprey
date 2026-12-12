@@ -169,6 +169,7 @@ mod tests {
             starttime,
             comm: "bash".to_string(),
             exe_base: "bash".to_string(),
+            cwd: String::new(),
         }
     }
 

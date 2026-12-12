@@ -7,8 +7,9 @@
 auto: true
 # Write JSON only for events that raise an alert.
 alerts_only: true
-# SIGKILL a built-in sensitive path that is not one of the component rules.
+# Log enforce=on. A built-in sensitive path stays an alert.
 # The rules below deny the nine credential components inside the syscall.
+# A rule with action kill is what sends SIGKILL.
 enforce: true
 # Alert JSON. packaging/asprey.service creates this directory.
 log_file: /var/log/asprey/events.json

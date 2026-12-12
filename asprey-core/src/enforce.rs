@@ -83,15 +83,14 @@ mod tests {
             path: ".ssh".to_string(),
             action: RuleAction::Log,
         }];
-        let action = resolve_action("/home/a/.ssh/config", &rules, false, true);
+        let action = resolve_action("/home/a/.ssh/config", &rules, false);
         assert_eq!(action, Some(RuleAction::Log));
         assert_eq!(enforcement_action(action), None);
     }
 
-    /// Flag run: empty rules, built-in lists, `enforce` on. A component
-    /// `kill` is not modeled here.
+    /// Empty rules. A built-in sensitive path is log, so it does not signal.
     #[test]
-    fn builtin_alerts_terminate_only_sensitive_paths() {
+    fn builtin_sensitive_does_not_terminate() {
         let policy = Policy::builtin();
         let decide = |kind, target: &str| {
             let alerts = policy.alerts(kind, target);
@@ -99,31 +98,41 @@ mod tests {
                 .iter()
                 .any(|alert| alert.code == ALERT_SENSITIVE_PATH);
             let action = match component_path(kind, target) {
-                Some(path) => resolve_action(path, &[], builtin, true),
+                Some(path) => resolve_action(path, &[], builtin),
                 None => None,
             };
             enforcement_action(action)
         };
-        assert_eq!(
-            decide(KIND_OPEN, "/home/a/.ssh/config"),
-            Some(EnforceAction::Terminate)
-        );
-        assert_eq!(
-            decide(KIND_EXEC, "/tmp/id_ed25519"),
-            Some(EnforceAction::Terminate)
-        );
-        assert_eq!(
-            decide(KIND_CONNECT, "unix:/home/a/.ssh/agent"),
-            Some(EnforceAction::Terminate)
-        );
-        assert_eq!(
-            decide(KIND_EXEC, "/home/a/.ssh/nc"),
-            Some(EnforceAction::Terminate)
-        );
+        assert_eq!(decide(KIND_OPEN, "/home/a/.ssh/config"), None);
+        assert_eq!(decide(KIND_EXEC, "/tmp/id_ed25519"), None);
+        assert_eq!(decide(KIND_CONNECT, "unix:/home/a/.ssh/agent"), None);
+        assert_eq!(decide(KIND_EXEC, "/home/a/.ssh/nc"), None);
         assert_eq!(decide(KIND_EXEC, "/usr/bin/nc"), None);
         assert_eq!(decide(KIND_CONNECT, "169.254.169.254:80"), None);
         assert_eq!(decide(KIND_CONNECT, "127.0.0.1:4444"), None);
         assert_eq!(decide(KIND_OPEN, "/etc/hostname"), None);
+    }
+
+    #[test]
+    fn component_kill_terminates_and_deny_does_not() {
+        let kill = resolve_action(
+            "/home/a/work/notes",
+            &[ComponentRule {
+                path: "work".to_string(),
+                action: RuleAction::Kill,
+            }],
+            false,
+        );
+        let deny = resolve_action(
+            "/home/a/.ssh/config",
+            &[ComponentRule {
+                path: ".ssh".to_string(),
+                action: RuleAction::Deny,
+            }],
+            true,
+        );
+        assert_eq!(enforcement_action(kill), Some(EnforceAction::Terminate));
+        assert_eq!(enforcement_action(deny), None);
     }
 
     #[test]

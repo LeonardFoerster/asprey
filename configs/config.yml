@@ -1,5 +1,6 @@
 auto: true
 alerts_only: true
+# Log enforce=on. A kill rule sends SIGKILL. A built-in sensitive path stays an alert.
 enforce: true
 log_file: /var/log/asprey/events.json
 rules:

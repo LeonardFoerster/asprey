@@ -122,6 +122,7 @@ pub struct ReportFields {
     pub signal: String,
     pub ids: String,
     pub lineage: String,
+    pub cwd: String,
 }
 
 impl ReportFields {
@@ -134,6 +135,7 @@ impl ReportFields {
             && self.signal.is_empty()
             && self.ids.is_empty()
             && self.lineage.is_empty()
+            && self.cwd.is_empty()
     }
 }
 
@@ -274,6 +276,7 @@ pub fn panel_body(fields: &ReportFields, width: usize) -> Vec<String> {
         ("signal", fields.signal.as_str()),
         ("ids", fields.ids.as_str()),
         ("lineage", fields.lineage.as_str()),
+        ("cwd", fields.cwd.as_str()),
     ];
     rows.iter()
         .filter(|(_, value)| !value.is_empty())
@@ -693,6 +696,41 @@ mod tests {
         assert!(text.contains("EPERM"), "{text}");
         assert!(text.contains("process"), "{text}");
         assert_plain(&text);
+    }
+
+    #[test]
+    fn denied_result_names_the_rule() {
+        let mut report = deny();
+        report.fields.result = "EPERM .ssh".to_string();
+        let frame = terminal_frame(&FrameInput {
+            columns: 72,
+            max_lines: 24,
+            phase_label: Some("BLOCKED"),
+            phase_detail: "blocked access to ssh.txt",
+            header_word: "DENY",
+            rows: &[report],
+            home: None,
+        });
+        let text = frame.lines.join("\n");
+        assert!(text.contains("EPERM .ssh"), "{text}");
+    }
+
+    #[test]
+    fn frame_shows_the_session_directory() {
+        let mut report = deny();
+        report.fields.cwd = "/home/a/work/app".to_string();
+        let frame = terminal_frame(&FrameInput {
+            columns: 72,
+            max_lines: 24,
+            phase_label: Some("ALERT"),
+            phase_detail: "accessed ssh.txt",
+            header_word: "DENY",
+            rows: &[report],
+            home: None,
+        });
+        let text = frame.lines.join("\n");
+        assert!(text.contains("cwd"), "{text}");
+        assert!(text.contains("/home/a/work/app"), "{text}");
     }
 
     #[test]

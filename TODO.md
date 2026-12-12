@@ -58,8 +58,8 @@ The source wins when a card and the code disagree. Update the card in that same 
 
 | Fixture | `enforcement_action` | `sample` after `observe` |
 | --- | --- | --- |
-| Open `/home/a/.ssh/config`, caller passes `blocked: true` | `Some(Terminate)` | `Blocked` |
-| Same open, `blocked: false` | `Some(Terminate)` | `Alert` |
+| Open `/home/a/.ssh/config`, caller passes `blocked: true` | `None` | `Blocked` |
+| Same open, `blocked: false` | `None` | `Alert` |
 | Connect `169.254.169.254:80` | `None` | `Alert` |
 | Connect `127.0.0.1:4444` | `None` | `Watching` |
 | Connect `127.0.0.1:9` | `None` | `Watching` |

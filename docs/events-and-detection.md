@@ -43,13 +43,13 @@ Four codes exist.
 
 ## What `--enforce` terminates
 
-`enforcement_action` returns terminate only when the resolved action is `kill`. A component rule supplies `deny`, `kill`, or `log`. A built-in `sensitive_path` from a matcher other than the component list is `kill` when `enforce` is on and `log` when it is off. On a boot-file run the component list is the file's `rules`, not `sensitive_components`. The daemon sends `SIGKILL` for `kill` and does not signal for `deny` or `log`. How to turn a flag-run kill on, the fallback reasons, and the manual check are in [usage.md](usage.md).
+`enforcement_action` returns terminate only when the resolved action is `kill`. A component rule supplies `deny`, `kill`, or `log`. A built-in `sensitive_path` from a matcher other than the component list is `log`, including when `enforce` is on. On a boot-file run the component list is the file's `rules`, not `sensitive_components`. The daemon sends `SIGKILL` for `kill` and does not signal for `deny` or `log`. How a `kill` rule is written, the fallback reasons, and the manual check are in [usage.md](usage.md).
 
 | Alert | Action |
 | --- | --- |
 | component rule `deny` on an open, exec, or unix connect | `EPERM` from the LSM hook. No `SIGKILL`. The alert is still `sensitive_path` |
-| component rule `kill`, or a built-in `sensitive_path` with `enforce` on | `SIGKILL`, including when `unexpected_exec` is also set |
-| component rule `log`, or a built-in `sensitive_path` with `enforce` off | detection only |
+| component rule `kill` | `SIGKILL`, including when `unexpected_exec` is also set |
+| component rule `log`, or a built-in `sensitive_path` | detection only |
 | `metadata_endpoint` | no |
 | `unexpected_exec` alone | no |
 | `unusual_connect` | no |
@@ -67,6 +67,8 @@ The input is the syscall string, split on `/`, with empty pieces dropped. Matchi
 - **Component path.** A contiguous run of components equals the sequence. `.config/gh` matches `/home/a/.config/gh/hosts.yml` and does not match `/home/a/.config/gh-other/x`.
 
 Open and exec both use these five lists. A unix connect strips the `unix:` prefix and then uses the same lists. An empty path is not sensitive.
+
+A boot-file `files` entry is separate. It is not a component and it is not put in `DENY_COMP`. A path containing `/` matches the syscall string exactly, so `/home/a/work/app/.env` does not match `/home/a/work/app/.env.local` or `/home/a/other/.env`. A path with no `/` matches the final component, so `credentials` matches `/home/a/work/app/credentials` and does not match `mycredentials`. A path that contains `..` is compared as written. The action is `log` or `kill`. The stricter of that action and any component rule wins. A hit is still `sensitive_path`.
 
 ### Built-in lists
 

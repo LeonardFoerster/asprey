@@ -17,8 +17,9 @@ mod status;
 mod track;
 
 pub use agents::{
-    InstallEntry, InstalledAgent, auto_selector, include_known_agents, installed_agents,
-    known_agent_ids, read_install_entries,
+    AGENTS_CONFIG_PATH, AgentEntry, AgentFile, InstallEntry, InstalledAgent, agents_to_json,
+    apply_agent_file, auto_selector, enabled_agent_ids, include_known_agents, installed_agents,
+    known_agent_ids, merge_installed, parse_agents, read_install_entries, seed_agents,
 };
 pub use config::{
     BOOT_CONFIG_PATH, EXAMPLE_CONFIG, FileConfig, FlagSet, LoadedBoot, PolicySource, ResolvedRun,
@@ -44,7 +45,8 @@ pub use report::{
     terminal_frame, terminal_panel, terminal_width,
 };
 pub use rules::{
-    ComponentRule, RuleAction, RuleDecision, component_path, resolve_action, resolve_decision,
+    ComponentRule, FileRule, MAX_FILE_RULES, RuleAction, RuleDecision, component_path,
+    resolve_action, resolve_decision,
 };
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
@@ -160,24 +162,25 @@ mod tests {
     }
 
     fn flag_run_action(event: &Event, observation: &mut Observation) -> Option<EnforceAction> {
-        decide(event, observation, &[], true)
+        decide(event, observation, &[])
     }
 
     fn decide(
         event: &Event,
         observation: &mut Observation,
         rules: &[ComponentRule],
-        enforce: bool,
     ) -> Option<EnforceAction> {
         let builtin_sensitive = observation.alerts.contains(&ALERT_SENSITIVE_PATH);
         let decision = match component_path(event.kind, &observation.target) {
-            Some(path) => resolve_decision(path, rules, builtin_sensitive, enforce),
+            Some(path) => resolve_decision(path, rules, &[], builtin_sensitive),
             None => RuleDecision {
                 action: None,
                 component_hit: false,
+                file_hit: false,
+                rule: String::new(),
             },
         };
-        if decision.component_hit {
+        if decision.component_hit || decision.file_hit {
             record_component_match(observation);
         }
         enforcement_action(decision.action)
@@ -202,8 +205,8 @@ mod tests {
         assert!(killed.saw_tree_update);
         assert_eq!(killed.alerts, vec!["sensitive_path"]);
         assert_eq!(alerted.alerts, vec!["sensitive_path"]);
-        assert_eq!(killed.action, Some(EnforceAction::Terminate));
-        assert_eq!(alerted.action, Some(EnforceAction::Terminate));
+        assert_eq!(killed.action, None);
+        assert_eq!(alerted.action, None);
         assert_eq!(killed.phase, StatusPhase::Blocked);
         assert_ne!(killed.phase, StatusPhase::Alert);
         assert_eq!(alerted.phase, StatusPhase::Alert);

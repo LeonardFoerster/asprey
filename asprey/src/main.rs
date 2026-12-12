@@ -19,13 +19,14 @@ use std::time::{Duration, Instant};
 
 use asprey_common::{TrackedProc, kind_name};
 use asprey_core::{
-    ALERT_SENSITIVE_PATH, BOOT_CONFIG_PATH, EmitMode, EnforceAction, EnforceGate, FlagSet,
-    INTEREST_NOISE, Policy, PolicySource, ProcSnapshot, ProcTree, ReconcilePlan, RuleAction,
-    RuleDecision, SeedEdit, Selector, Severity, StatusEvent, StatusTracker, TrackedSeed,
-    TreeUpdate, component_path, enforce_gate, enforcement_action, event_from_bytes,
-    include_known_agents, installed_agents, interpret, known_agent_ids, list_briefs,
-    load_boot_config, parse_proc_stat, plan_reconcile, plan_sync_seed, read_info,
-    read_install_entries, record_component_match, resolve, resolve_decision, select_tree, task_dir,
+    AGENTS_CONFIG_PATH, ALERT_SENSITIVE_PATH, AgentFile, BOOT_CONFIG_PATH, EmitMode, EnforceAction,
+    EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource, ProcSnapshot,
+    ProcTree, ReconcilePlan, RuleAction, RuleDecision, SeedEdit, Selector, Severity, StatusEvent,
+    StatusTracker, TrackedSeed, TreeUpdate, agents_to_json, apply_agent_file, component_path,
+    enabled_agent_ids, enforce_gate, enforcement_action, event_from_bytes, include_known_agents,
+    installed_agents, interpret, known_agent_ids, list_briefs, load_boot_config, merge_installed,
+    parse_agents, parse_proc_stat, plan_reconcile, plan_sync_seed, read_info, read_install_entries,
+    record_component_match, resolve, resolve_decision, seed_agents, select_tree, task_dir,
     to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
@@ -153,7 +154,16 @@ fn main() -> anyhow::Result<()> {
         cgroups: run.cgroups.clone(),
         ..Selector::default()
     };
-    if run.auto {
+    // The agents file is a boot-file feature. A selector flag, including
+    // `--auto`, keeps the compiled catalog and does not read or write the file.
+    let boot_agents = if from_boot && run.auto {
+        Some(prepare_boot_agents()?)
+    } else {
+        None
+    };
+    if let Some(agents) = &boot_agents {
+        apply_agent_file(&mut selector, &agents.file);
+    } else if run.auto {
         include_known_agents(&mut selector);
     }
     // Open the tty before the logger so a missing terminal fails before
@@ -213,14 +223,7 @@ fn main() -> anyhow::Result<()> {
             "status tty idle_ms={status_idle_ms} hold_ms={status_hold_ms} refresh_ms={status_refresh_ms}"
         );
     }
-    log::info!(
-        "enforce={}",
-        if run.enforce {
-            "terminate class=sensitive_path"
-        } else {
-            "off"
-        }
-    );
+    log::info!("enforce={}", if run.enforce { "on" } else { "off" });
     if !run.rules.is_empty() {
         for rule in &run.rules {
             log::info!(
@@ -230,7 +233,22 @@ fn main() -> anyhow::Result<()> {
             );
         }
     }
-    if run.auto {
+    for file in &run.files {
+        log::info!(
+            "file path={} action={}",
+            flat(&file.path),
+            file.action.as_str()
+        );
+    }
+    if let Some(agents) = &boot_agents {
+        if agents.write {
+            let body = agents_to_json(&agents.file);
+            if let Err(err) = std::fs::write(AGENTS_CONFIG_PATH, body) {
+                log::warn!("write {AGENTS_CONFIG_PATH}: {err}");
+            }
+        }
+        log::info!("auto agents={}", enabled_agent_ids(&agents.file));
+    } else if run.auto {
         log::info!("auto agents={}", known_agent_ids());
     }
     log_installed_agents();
@@ -300,34 +318,37 @@ fn main() -> anyhow::Result<()> {
                 log_updates(&observation.updates);
                 // `deny` already returned EPERM from the LSM hook. `kill` is
                 // applied here because the tracepoint cannot fail the syscall.
-                // A component `kill` does not consult `enforce`. A built-in
-                // sensitive path is `kill` only when `enforce` is on.
+                // Only a rule whose action is `kill` signals. A built-in
+                // sensitive path stays `log`.
                 let builtin_sensitive = observation.alerts.contains(&ALERT_SENSITIVE_PATH);
                 let decision = match component_path(event.kind, &observation.target) {
-                    Some(path) => {
-                        resolve_decision(path, &run.rules, builtin_sensitive, run.enforce)
-                    }
+                    Some(path) => resolve_decision(path, &run.rules, &run.files, builtin_sensitive),
                     None => RuleDecision {
                         action: None,
                         component_hit: false,
+                        file_hit: false,
+                        rule: String::new(),
                     },
                 };
-                if decision.component_hit {
+                if decision.component_hit || decision.file_hit {
                     record_component_match(&mut observation);
                 }
+                let cwd = session_field(&tree, event.root_pid);
+                let rule = rule_field(&decision.rule);
                 let blocked = match enforcement_action(decision.action) {
                     Some(EnforceAction::Terminate) => {
                         match terminate_group(&mut probe, proc_root, event.pid, our_pid) {
                             Ok(()) => {
                                 metrics.enforced = metrics.enforced.wrapping_add(1);
                                 log::warn!(
-                                    "enforced action=kill signal=KILL pid={} tid={} ppid={} comm={} target={} ancestors={}",
+                                    "enforced action=kill signal=KILL pid={} tid={} ppid={} comm={} target={} ancestors={}{}",
                                     event.pid,
                                     event.tid,
                                     event.ppid,
                                     flat(&observation.comm),
                                     flat(&observation.target),
-                                    flat(&observation.ancestors)
+                                    flat(&observation.ancestors),
+                                    cwd
                                 );
                                 true
                             }
@@ -348,13 +369,15 @@ fn main() -> anyhow::Result<()> {
                     }
                     None if decision.action == Some(RuleAction::Deny) => {
                         log::warn!(
-                            "denied action=deny errno=EPERM pid={} tid={} ppid={} comm={} target={} ancestors={}",
+                            "denied action=deny errno=EPERM{} pid={} tid={} ppid={} comm={} target={} ancestors={}{}",
+                            rule,
                             event.pid,
                             event.tid,
                             event.ppid,
                             flat(&observation.comm),
                             flat(&observation.target),
-                            flat(&observation.ancestors)
+                            flat(&observation.ancestors),
+                            cwd
                         );
                         true
                     }
@@ -387,7 +410,7 @@ fn main() -> anyhow::Result<()> {
                         None => {}
                     }
                     log::warn!(
-                        "detection severity={} alerts={} action={} access={} pid={} ppid={} comm={} target={} ancestors={}",
+                        "detection severity={} alerts={} action={} access={} pid={} ppid={} comm={} target={} ancestors={}{}",
                         observation.severity.map(Severity::as_str).unwrap_or("none"),
                         observation.alerts.join(","),
                         kind_name(event.kind),
@@ -396,7 +419,8 @@ fn main() -> anyhow::Result<()> {
                         event.ppid,
                         flat(&observation.comm),
                         flat(&observation.target),
-                        flat(&observation.ancestors)
+                        flat(&observation.ancestors),
+                        cwd
                     );
                 }
                 if observation.emit {
@@ -590,7 +614,11 @@ fn remember_tree(tree: &mut ProcTree, seed: &TrackedSeed) -> Vec<TreeUpdate> {
     } else {
         ""
     };
-    tree.note_task(seed.pid, seed.ppid, seed.root_pid, &seed.comm, exe)
+    let updates = tree.note_task(seed.pid, seed.ppid, seed.root_pid, &seed.comm, exe);
+    if seed.pid == seed.root_pid {
+        tree.set_session_cwd(seed.pid, &seed.cwd);
+    }
+    updates
 }
 
 /// Send `SIGKILL` to the thread group that touched a sensitive path.
@@ -703,7 +731,35 @@ fn log_updates(updates: &[TreeUpdate]) {
     }
 }
 
-fn log_installed_agents() {
+struct BootAgents {
+    file: AgentFile,
+    write: bool,
+}
+
+fn prepare_boot_agents() -> anyhow::Result<BootAgents> {
+    let entries = install_entries();
+    match std::fs::read_to_string(AGENTS_CONFIG_PATH) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BootAgents {
+            file: seed_agents(&entries),
+            write: true,
+        }),
+        Err(err) => Err(anyhow::anyhow!(
+            "read {AGENTS_CONFIG_PATH}: {err}. Refusing to attach"
+        )),
+        Ok(text) => {
+            let file = parse_agents(&text).map_err(|err| {
+                anyhow::anyhow!("parse {AGENTS_CONFIG_PATH}: {err}. Refusing to attach")
+            })?;
+            let (merged, changed) = merge_installed(&file, &installed_agents(&entries));
+            Ok(BootAgents {
+                file: merged,
+                write: changed,
+            })
+        }
+    }
+}
+
+fn install_entries() -> Vec<InstallEntry> {
     let mut entries = Vec::new();
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
@@ -715,8 +771,29 @@ fn log_installed_agents() {
             entries.extend(read_install_entries(&Path::new(&home).join(".local/bin")));
         }
     }
-    for agent in installed_agents(&entries) {
+    entries
+}
+
+fn log_installed_agents() {
+    for agent in installed_agents(&install_entries()) {
         log::info!("agent installed id={} path={}", agent.id, flat(&agent.path));
+    }
+}
+
+fn rule_field(rule: &str) -> String {
+    if rule.is_empty() {
+        String::new()
+    } else {
+        format!(" rule={}", flat(rule))
+    }
+}
+
+fn session_field(tree: &ProcTree, root_pid: u32) -> String {
+    let cwd = tree.session_cwd(root_pid);
+    if cwd.is_empty() {
+        String::new()
+    } else {
+        format!(" cwd={}", flat(cwd))
     }
 }
 
