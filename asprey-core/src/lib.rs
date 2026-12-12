@@ -1,6 +1,6 @@
-//! Userspace logic that does not need a kernel. Policy, the process tree,
-//! `/proc` discovery, track-map plans, and event decoding live here so they
-//! can be tested without `CAP_BPF`.
+//! Userspace logic that does not need a kernel. Policy, component rules, the
+//! process tree, `/proc` discovery, track-map plans, and event decoding live
+//! here so they can be tested without `CAP_BPF`.
 
 mod agents;
 mod config;
@@ -11,6 +11,7 @@ mod layout;
 mod observe;
 mod policy;
 mod proctree;
+mod rules;
 mod status;
 mod track;
 
@@ -33,6 +34,7 @@ pub use policy::{
     Alert, Policy, Severity,
 };
 pub use proctree::{ProcTree, TreeUpdate};
+pub use rules::{ComponentRule, RuleAction, resolve_action};
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
 };
