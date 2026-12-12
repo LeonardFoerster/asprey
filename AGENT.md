@@ -37,7 +37,7 @@ Open work is [TODO.md](TODO.md). One session takes one open card. Parked items a
 ```
 asprey-ebpf     tracepoints. Miss path: tid lookup, else tgid lookup, return.
 asprey-common   repr(C) Event (256 bytes), TrackedProc, Counters. no_std.
-asprey-core     policy, tree, /proc, track plans, decode, tracefs check, status source, enforce gate, boot file. No aya.
+asprey-core     policy, component rules, tree, /proc, track plans, decode, tracefs and deny-layout checks, status source, enforce gate, boot file. No aya.
 asprey          daemon: CLI, load, ring loop, JSON, stderr, optional tty, optional SIGKILL.
 policies/default.json   mirror of Policy::builtin(). Not opened unless --policy points at it.
 scripts/smoke.sh        root observation check. Does not pass --enforce.
@@ -74,13 +74,14 @@ asprey       →  asprey-common, asprey-core, aya, libc, clap
 | Built-in agent catalog for `--auto`, and which installed paths count | `asprey-core/src/agents.rs` (`include_known_agents`, `installed_agents`). The daemon ORs the catalog into the selector, lists `PATH` and `$HOME/.local/bin`, and writes the stderr lines. |
 | Keep, stamp, and remove for one `TRACKED` value or one seed | `asprey-core/src/track.rs` (`plan_reconcile`, `plan_sync_seed`). The daemon applies the plan and writes the stderr line. |
 | sockaddr formatting | `asprey-core/src/decode.rs` |
-| Tracefs offset check | `asprey-core/src/layout.rs` |
-| Whether an alert becomes a kill | `asprey-core/src/enforce.rs` |
-| Boot file parse and flag override | `asprey-core/src/config.rs` (`parse_config`, `load_boot_config`, `resolve`). The daemon reads `/etc/asprey/config.yml` when that file exists. A missing file uses the compiled `configs/example.yml`. |
+| Tracefs offset check and the deny-hook BTF offsets | `asprey-core/src/layout.rs` |
+| Whether a resolved action becomes a kill | `asprey-core/src/enforce.rs` |
+| Component rules and the stricter action | `asprey-core/src/rules.rs` (`resolve_action`, `resolve_decision`) |
+| Boot file parse and flag override | `asprey-core/src/config.rs` (`parse_config`, `load_boot_config`, `resolve`). The daemon reads `/etc/asprey/config.yml` when that file exists. A missing file uses the compiled `configs/example.yml`. `rules` are carried only when that file was read. |
 
 A new `asprey-core` module is `src/<name>.rs`, a private `mod` in `lib.rs`, and a `pub use` of what the daemon should call. Keep `aya` out of that crate.
 
-Put a business rule next to the data it constrains: path match rules in `Policy`, tree life rules in `ProcTree`, the keep/stamp/remove choice in `plan_reconcile` and `plan_sync_seed`, the kill decision in `enforcement_action`, the status phase in `StatusTracker`. The daemon orchestrates those results. It does not grow a second matcher.
+Put a business rule next to the data it constrains: path match rules in `Policy`, component actions in `resolve_action`, tree life rules in `ProcTree`, the keep/stamp/remove choice in `plan_reconcile` and `plan_sync_seed`, the kill decision in `enforcement_action`, the status phase in `StatusTracker`. The daemon orchestrates those results. It does not grow a second matcher. `DENY_COMP` holds only the components whose action is `deny`. The tracepoints do not match paths.
 
 Do not add a trait for every type. `discover` already takes a `proc_root: &Path`. That path is the seam. Add a port when a test double or a second real implementation needs it. `reconcile` and `sync_seed` in `asprey/src/main.rs` apply `plan_reconcile` and `plan_sync_seed` from `asprey-core` to the Aya `TRACKED` map and write the stderr line.
 
@@ -123,9 +124,9 @@ Startup order in `asprey/src/main.rs`:
 
 1. Parse the CLI. With no `--pid`, `--name`, `--cgroup`, or `--auto`, read `/etc/asprey/config.yml`. A missing file uses the compiled `configs/example.yml` and later logs `config source=example`. An unreadable or invalid file refuses to attach. A selector flag ignores the file and the example, so `scripts/smoke.sh` does not pick up `enforce: true` from either. Then reject `--pid 0`, an empty `--name` or `--cgroup`, and an empty selector. This happens before the logger and before `/dev/tty` is opened. `--auto`, from the flag or the file, fills the selector from the catalog.
 2. If `--status`, open `/dev/tty` before load. Failure returns without attaching. The logger is installed next. When stderr is a terminal of at least 16 rows and 56 columns, it enters the alternate screen and draws the frame in `asprey/src/log_out.rs`. A smaller terminal prints `❯ asprey  ·  agent watch` and scrolling panels. When that frame is on the same tty, the header chip is the status row and the last-line row is not drawn. A pipe, a journal, or any other stderr that is not a terminal stays an `env_logger` record, so `scripts/smoke.sh` still sees `attached` as ordinary text. Default filter `info`. `RUST_LOG` overrides the filter. `RUST_LOG_STYLE` and `NO_COLOR` color the frame. A pipe stays plain. Truecolor needs `COLORTERM=truecolor` or `24bit`. Anything else uses the 16-color fallback.
-3. Load `--policy` when that flag is set. Otherwise use a `policy` section from the boot file, or `Policy::builtin()` when the section is omitted. A selector-flag run does not read the boot file or the example. When the example supplied the run, log `config source=example`, then log the policy line (`components`, `basenames`, `exec_names`, `metadata_addrs`, `unusual_ports`, `emit_mode`). If `--status`, log `status tty` with the timer values after the floors below. Then log `enforce=off` or `enforce=terminate class=sensitive_path`. With `--auto`, log `auto agents=…`. Then log `agent installed id=… path=…` for each catalog binary on `PATH` or `$HOME/.local/bin`. One `read_link` hop, the same id once, and the install is not a root. Those lines are before the tracefs check.
+3. Load `--policy` when that flag is set. Otherwise use a `policy` section from the boot file, or `Policy::builtin()` when the section is omitted. A selector-flag run does not read the boot file or the example, and its rule list is empty. A boot-file run clears `sensitive_components` so `rules` are the only component source. When the example supplied the run, log `config source=example`, then log the policy line (`components`, `basenames`, `exec_names`, `metadata_addrs`, `unusual_ports`, `emit_mode`). If `--status`, log `status tty` with the timer values after the floors below. Then log `enforce=off` or `enforce=terminate class=sensitive_path`. Then log `rule path=… action=…` for each rule. With `--auto`, log `auto agents=…`. Then log `agent installed id=… path=…` for each catalog binary on `PATH` or `$HOME/.local/bin`. One `read_link` hop, the same id once, and the install is not a root. Those lines are before the tracefs check.
 4. Read the tracefs format files. Refuse to attach on mismatch. Nothing is loaded yet.
-5. Call `load`. It raises `RLIMIT_MEMLOCK` to infinity first. Failure of that call is a debug log and does not stop startup. It then loads the object and attaches every probe. A failure returns before the daemon stays attached. Earlier links from this process are dropped with the object.
+5. Call `load`. It raises `RLIMIT_MEMLOCK` to infinity first. Failure of that call is a debug log and does not stop startup. It then loads the object and attaches every tracepoint. When a rule is `deny`, it also requires `bpf` in `/sys/kernel/security/lsm`, checks the dentry offsets in vmlinux BTF, and attaches `lsm_file_open`, `lsm_bprm_check`, and `lsm_sk_connect`. A `kill`/`log` file does not load those programs. A failure returns before the daemon stays attached and does not fall back from `deny` to `kill`. Earlier links from this process are dropped with the object. `DENY_COMP` is filled from the `deny` rules after load and before the `/proc` scan.
 6. Open the JSON writer (`log_file` from the boot file, or `--log-file`, otherwise stdout). This is after attach. If the open fails, the probes drop with the process and `detaching` is not logged.
 7. Install the `ctrlc` handler. SIGINT only.
 8. Scan `/proc`, fill `TRACKED`, and log `tree track` for each new key. Then log `attached; watching for agent activity`. If the tree is empty, log `no process matched the selector yet; rescanning` after that line and before the first status paint.
@@ -138,12 +139,12 @@ For one ring record the daemon already does this, in this order:
 
 1. A record shorter than 256 bytes increments `events_malformed`, is logged as `dropped a short ring-buffer record`, and is not interpreted. It does not increment `events_received`. A longer record is kept. `event_from_bytes` copies the first 256 bytes.
 2. `interpret` updates the tree, runs `Policy::alerts`, and chooses interest and emit. Tree updates are logged here.
-3. If enforcement is on and `enforcement_action` is terminate, `terminate_group` runs. The `enforced` line is logged here, before the detection line.
+3. Resolve the action with `resolve_decision`. A component hit records `sensitive_path`. If the action is `deny`, log `denied action=deny errno=EPERM` and do not call `terminate_group`. If `enforcement_action` is terminate, `terminate_group` runs. The `denied` or `enforced` line is logged here, before the detection line. `events_enforced` counts a successful `SIGKILL` only.
 4. With `--status`, `StatusTracker::observe` takes the same observation, including whether step 3 killed. The row is painted from `sample`.
 5. A non-empty alert list produces a stderr `detection` line.
 6. An emitted event is one JSON object per line.
 
-`--alerts-only` changes emit. It does not turn the kill off. The JSON object has no enforcement field. `kind` and `action` are both `kind_name` of the event. Dropping or renaming either one bumps `"v"`.
+`--alerts-only` changes emit. It does not turn `deny` or `kill` off. The JSON object has no enforcement field. `kind` and `action` are both `kind_name` of the event. Dropping or renaming either one bumps `"v"`.
 
 JSON is the data stream. `log` / `env_logger` is stderr only. `RUST_LOG` filters stderr, not the JSON lines. `RUST_LOG_STYLE` colors stderr records only. Stderr fields pass through `flat`, which turns whitespace into `_`. Do not do that to the JSON stream.
 
@@ -211,9 +212,9 @@ Do not put the rule in the kernel. Do not canonicalize paths in the matcher.
 
 ## Enforcement
 
-`--enforce` is off on a selector-flag run unless that flag is set. A start with no selector flag uses `/etc/asprey/config.yml` or, when that file is missing, `configs/example.yml`. Both set `enforce: true`. Either way it adds no probe, no map, and no JSON field. The probes stay `sys_enter` tracepoints, so a hit does not fail the syscall. The ring is read later. The process can be killed. The syscall is not undone.
+`--enforce` is off on a selector-flag run unless that flag is set. A start with no selector flag uses `/etc/asprey/config.yml` or, when that file is missing, `configs/example.yml`. Both set `enforce: true` and nine `rules` with `action: deny`. `deny` is the BPF LSM hooks `lsm_file_open`, `lsm_bprm_check`, and `lsm_sk_connect`, plus the `DENY_COMP` map. It returns `EPERM` and does not signal. `kill` and `log` do not fail the syscall. The ring is still read. A `kill` can still signal after the call has entered.
 
-`enforcement_action` returns terminate only when the alert list contains `sensitive_path`. That includes a sensitive open, a sensitive exec (including one that also has `unexpected_exec`), and a unix connect whose path is sensitive. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations.
+`enforcement_action` returns terminate only when the resolved action is `kill`. A component `deny` or `log` does not. A built-in `sensitive_path` that is not a component rule is `kill` when `enforce` is on and `log` when it is off. That includes a sensitive open, a sensitive exec (including one that also has `unexpected_exec`), and a unix connect whose path is sensitive. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations. A component match reports `sensitive_path` at high severity for `deny`, `kill`, and `log`.
 
 `terminate_group` reads the `TRACKED` starttime for the event's thread-group id (`pid`, not `tid`) and calls `enforce_gate`. On `Kill` it calls `kill(pid, SIGKILL)`, logs `enforced action=kill signal=KILL`, increments `events_enforced`, and marks the status sample `BLOCKED`. A skip or a failed `kill` logs `enforced fallback=alert-only` and leaves the sample unblocked, so that high-severity event stays `ALERT`.
 
@@ -229,7 +230,7 @@ Do not enforce metadata or medium alerts from this path. Do not signal from a pr
 
 Phases are `idle`, `watching`, `alert`, and `blocked`.
 
-- A successful kill starts `BLOCKED` for the hold and outranks `ALERT`. The same event does not also start `ALERT`. Another successful kill replaces the text and restarts the hold.
+- A `deny`, or a successful kill, starts `BLOCKED` for the hold and outranks `ALERT`. The same event does not also start `ALERT`. Another `deny` or successful kill replaces the text and restarts the hold.
 - Otherwise high severity (`sensitive_path`, `metadata_endpoint`) starts `ALERT`. Medium stays `watching`.
 - Any other attributed event refreshes `WATCHING` until the idle window passes. Noise refreshes that deadline and does not replace an existing watching detail. An empty watching detail becomes `agent activity`.
 - Holds and the idle window use a strict less-than (`now < until`, and elapsed `< idle`).
@@ -266,7 +267,7 @@ cargo clippy -p asprey-core -p asprey-common -- -D warnings
 cargo test -p asprey-core
 ```
 
-Tests live in the same file under `#[cfg(test)]`. They cover policy (including `policies/default.json` against `Policy::builtin()`), which alerts `--enforce` would terminate, the kill gate, ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the known-agent catalog (`--auto`) and the installed-path report, the status tracker, one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (`plan_reconcile`, `plan_sync_seed`), and the boot file (`parse_config`, `load_boot_config`, `resolve`, including that a missing file uses the example and a selector flag ignores a file that sets `enforce`), and the terminal frame strings. There are no tests in `asprey` or `asprey-ebpf`.
+Tests live in the same file under `#[cfg(test)]`. They cover policy (including `policies/default.json` against `Policy::builtin()`), which resolved action would terminate, the kill gate, component rules and `resolve_action`, ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the deny-layout BTF check, the known-agent catalog (`--auto`) and the installed-path report, the status tracker, one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (`plan_reconcile`, `plan_sync_seed`), and the boot file (`parse_config`, `load_boot_config`, `resolve`, including that a missing file uses the example, the nine `deny` rules, and a selector flag ignores a file that sets `enforce` and `rules`), and the terminal frame strings. There are no tests in `asprey` or `asprey-ebpf`. `./scripts/check.sh` does not attach the LSM programs.
 
 The script lints `asprey-core` and `asprey-common` only. The daemon crate and the eBPF crate need a separate, explicit request. Clippy on `asprey` builds the eBPF object.
 
@@ -299,7 +300,7 @@ Do not claim the daemon attaches, that smoke passed, or that a kill landed unles
 ## Ask before changing
 
 - Renaming crates or the `asprey` binary.
-- Putting match rules in the kernel, or signaling and rewriting syscall arguments from a probe.
+- Signaling from a probe, or rewriting syscall arguments. `DENY_COMP` is the kernel component match for `deny`. Do not add a second one, and do not match `kill` or `log` in a probe.
 - The shared `Event` / `TrackedProc` / `Counters` layout, or the tracefs offsets.
 - Switching attribution from the kernel map to the userspace tree.
 - Treating `policies/default.json` as something the daemon loads by itself.
@@ -313,7 +314,7 @@ Do not claim the daemon attaches, that smoke passed, or that a kill landed unles
 
 Leave these in place unless the task names them.
 
-- `--enforce` does not stop the syscall that was entered. The JSON line does not record the kill.
+- `kill` does not stop the syscall that was entered. `deny` stops that call and does not undo a read of a file that is already open. The JSON line does not record the kill or the denial.
 - Starttime 0 in `TRACKED` skips the pid-reuse check and still calls `kill`. The `/proc` read and the `kill` are separate calls.
 - Pids are the daemon's pid namespace. Container pids are not translated.
 - A child re-parented before attach is attributed only if some still-living ancestor matches the selector.

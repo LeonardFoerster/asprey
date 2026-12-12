@@ -7,7 +7,27 @@
 auto: true
 # Write JSON only for events that raise an alert.
 alerts_only: true
-# SIGKILL the thread group on a sensitive_path alert.
+# SIGKILL a built-in sensitive path that is not one of the component rules.
+# The rules below deny the nine credential components inside the syscall.
 enforce: true
 # Alert JSON. packaging/asprey.service creates this directory.
 log_file: /var/log/asprey/events.json
+rules:
+  - path: .ssh
+    action: deny
+  - path: .aws
+    action: deny
+  - path: .gnupg
+    action: deny
+  - path: .netrc
+    action: deny
+  - path: .kube
+    action: deny
+  - path: .docker
+    action: deny
+  - path: .azure
+    action: deny
+  - path: .password-store
+    action: deny
+  - path: .secrets
+    action: deny

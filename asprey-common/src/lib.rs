@@ -40,6 +40,25 @@ pub const SYSCALL_ARGS_OFF: usize = 16;
 /// Six argument slots starting at `SYSCALL_ARGS_OFF`. Not one format-file field.
 pub const SYSCALL_ARGS_SIZE: usize = 48;
 
+/// `DENY_COMP` key. Component text plus a trailing NUL, so the text is at
+/// most 31 bytes. A longer name cannot be a key.
+pub const DENY_KEY_LEN: usize = 32;
+
+/// Cap on `DENY_COMP` entries. The shipped file uses nine. A few dozen
+/// rules are enough; the map is not a general path index.
+pub const MAX_DENY_COMPONENTS: u32 = 64;
+
+/// Byte offsets of the kernel objects the deny hooks walk. Not CO-RE.
+/// Userspace compares vmlinux BTF to these constants and refuses to attach
+/// the LSM programs when they differ. `f_path` and `d_name` sit in anonymous
+/// unions on current kernels; the offsets are of those unions.
+pub const FILE_F_PATH_OFF: usize = 64;
+pub const PATH_DENTRY_OFF: usize = 8;
+pub const DENTRY_PARENT_OFF: usize = 24;
+pub const DENTRY_NAME_OFF: usize = 32;
+pub const QSTR_NAME_OFF: usize = 8;
+pub const BINPRM_FILE_OFF: usize = 88;
+
 pub const fn kind_name(kind: u32) -> &'static str {
     match kind {
         KIND_FORK => "fork",
@@ -122,6 +141,8 @@ const _: () = assert!(core::mem::offset_of!(Event, target) == 56);
 const _: () = assert!(core::mem::size_of::<TrackedProc>() == 16);
 const _: () = assert!(core::mem::align_of::<TrackedProc>() == 8);
 const _: () = assert!(core::mem::size_of::<Counters>() == 24);
+const _: () = assert!(core::mem::size_of::<[u8; DENY_KEY_LEN]>() == 32);
+const _: () = assert!(MAX_DENY_COMPONENTS == 64);
 
 // Safety: these types are repr(C), contain only integers and byte arrays,
 // and the asserts above pin their layout. Any bit pattern is a valid value.

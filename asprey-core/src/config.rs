@@ -11,8 +11,11 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use asprey_common::{DENY_KEY_LEN, MAX_DENY_COMPONENTS};
+
 use crate::observe::EmitMode;
 use crate::policy::Policy;
+use crate::rules::ComponentRule;
 
 /// Path the daemon reads when the command line has no selector flag.
 pub const BOOT_CONFIG_PATH: &str = "/etc/asprey/config.yml";
@@ -61,6 +64,10 @@ pub struct FileConfig {
     pub status_hold_ms: Option<u64>,
     #[serde(default)]
     pub policy: Option<Policy>,
+    /// One component and one action. Omitted or empty matches nothing. It
+    /// does not fall back to the built-in component names.
+    #[serde(default)]
+    pub rules: Vec<ComponentRule>,
 }
 
 /// Flags that were actually passed. Absent bools are false. Absent timers
@@ -105,6 +112,8 @@ pub struct ResolvedRun {
     pub emit: EmitMode,
     pub log_file: Option<PathBuf>,
     pub policy: PolicySource,
+    /// Boot-file rules, or empty when a selector flag ignored the file.
+    pub rules: Vec<ComponentRule>,
     pub discover_ms: u64,
     pub stats_ms: u64,
     pub status_ms: u64,
@@ -121,7 +130,9 @@ pub struct LoadedBoot {
 }
 
 pub fn parse_config(text: &str) -> Result<FileConfig, String> {
-    serde_saphyr::from_str(text).map_err(|err| err.to_string())
+    let config = serde_saphyr::from_str::<FileConfig>(text).map_err(|err| err.to_string())?;
+    validate_rules(&config.rules)?;
+    Ok(config)
 }
 
 /// Turn a read of [`BOOT_CONFIG_PATH`] into a config. `NotFound` selects the
@@ -167,6 +178,7 @@ fn flags_only(flags: FlagSet) -> ResolvedRun {
         emit: emit_mode(flags.alerts_only, flags.all_events),
         log_file: flags.log_file,
         policy: policy_source(None, flags.policy_path),
+        rules: Vec::new(),
         discover_ms: flags.discover_ms.unwrap_or(DEFAULT_DISCOVER_MS),
         stats_ms: flags.stats_ms.unwrap_or(DEFAULT_STATS_MS),
         status_ms: flags.status_ms.unwrap_or(DEFAULT_STATUS_MS),
@@ -203,6 +215,7 @@ fn from_file(file: FileConfig, flags: FlagSet) -> ResolvedRun {
         emit: emit_mode(alerts_only, all_events),
         log_file: flags.log_file.or(file.log_file),
         policy: policy_source(file.policy, flags.policy_path),
+        rules: file.rules,
         discover_ms: flags
             .discover_ms
             .or(file.discover_ms)
@@ -251,6 +264,45 @@ fn emit_mode(alerts_only: bool, all_events: bool) -> EmitMode {
     }
 }
 
+fn validate_rules(rules: &[ComponentRule]) -> Result<(), String> {
+    if rules.len() > MAX_DENY_COMPONENTS as usize {
+        return Err(format!(
+            "rules list has {} entries; the cap is {MAX_DENY_COMPONENTS}",
+            rules.len()
+        ));
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        validate_rule_path(&rule.path)?;
+        if rules[..index]
+            .iter()
+            .any(|earlier| earlier.path == rule.path)
+        {
+            return Err(format!("duplicate rule path \"{}\"", rule.path));
+        }
+    }
+    Ok(())
+}
+
+fn validate_rule_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("rule path \"\" is empty".to_string());
+    }
+    if path.contains('/') {
+        return Err(format!("rule path \"{path}\" contains '/'"));
+    }
+    if path == "." || path == ".." {
+        return Err(format!("rule path \"{path}\" is not a component"));
+    }
+    // The map key is the component plus a trailing NUL.
+    if path.len() > DENY_KEY_LEN - 1 {
+        return Err(format!(
+            "rule path \"{path}\" is longer than {} bytes",
+            DENY_KEY_LEN - 1
+        ));
+    }
+    Ok(())
+}
+
 fn policy_source(inline: Option<Policy>, path: Option<PathBuf>) -> PolicySource {
     if let Some(path) = path {
         return PolicySource::Path(path);
@@ -270,6 +322,7 @@ mod tests {
 
     use super::*;
     use crate::policy::ALERT_SENSITIVE_PATH;
+    use crate::rules::{RuleAction, resolve_action};
 
     fn shipped_text() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../configs/config.yml");
@@ -296,11 +349,144 @@ mod tests {
         );
         assert!(config.policy.is_none());
         assert!(!config.status);
-        let run = resolve(Some(config), FlagSet::default()).unwrap();
+        let paths = [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".netrc",
+            ".kube",
+            ".docker",
+            ".azure",
+            ".password-store",
+            ".secrets",
+        ];
+        assert_eq!(config.rules.len(), paths.len());
+        for (rule, path) in config.rules.iter().zip(paths) {
+            assert_eq!(rule.path, path);
+            assert_eq!(rule.action, RuleAction::Deny);
+        }
+        let run = resolve(Some(config.clone()), FlagSet::default()).unwrap();
         assert!(run.auto);
         assert!(run.enforce);
         assert_eq!(run.emit, EmitMode::AlertsOnly);
         assert!(matches!(run.policy, PolicySource::Builtin));
+        assert_eq!(run.rules, config.rules);
+    }
+
+    #[test]
+    fn selector_flag_ignores_rules_and_enforce() {
+        let text = "\
+enforce: true
+rules:
+  - path: .ssh
+    action: deny
+";
+        let config = parse_config(text).unwrap();
+        assert_eq!(config.rules[0].action, RuleAction::Deny);
+        let run = resolve(Some(config), selector_flags()).unwrap();
+        assert!(run.rules.is_empty());
+        assert!(!run.enforce);
+    }
+
+    #[test]
+    fn omitted_or_empty_rules_stay_empty() {
+        let small = parse_config("auto: true\n").unwrap();
+        assert!(small.rules.is_empty());
+        let run = resolve(Some(small), FlagSet::default()).unwrap();
+        assert!(run.rules.is_empty());
+
+        let empty = parse_config("auto: true\nrules: []\n").unwrap();
+        assert!(empty.rules.is_empty());
+        let run = resolve(Some(empty), FlagSet::default()).unwrap();
+        assert!(run.rules.is_empty());
+    }
+
+    #[test]
+    fn invalid_rules_name_the_bad_value() {
+        let cases = [
+            (
+                "auto: true\nrules:\n  - path: .ssh\n    action: deny\n  - path: .ssh\n    action: log\n",
+                ".ssh",
+            ),
+            (
+                "auto: true\nrules:\n  - path: \"\"\n    action: deny\n",
+                "\"\"",
+            ),
+            (
+                "auto: true\nrules:\n  - path: /home/a/secrets\n    action: deny\n",
+                "/home/a/secrets",
+            ),
+            (
+                "auto: true\nrules:\n  - path: \".\"\n    action: deny\n",
+                "\".\"",
+            ),
+            (
+                "auto: true\nrules:\n  - path: \"..\"\n    action: deny\n",
+                "\"..\"",
+            ),
+            (
+                "auto: true\nrules:\n  - path: .ssh\n    action: bounce\n",
+                "bounce",
+            ),
+            (
+                "auto: true\nrules:\n  - path: .ssh\n    action: deny\n    glob: 1\n",
+                "glob",
+            ),
+            ("auto: true\nrules:\n  - action: deny\n", "path"),
+            ("auto: true\nrules:\n  - path: .ssh\n", "action"),
+        ];
+        for (text, bad) in cases {
+            let err = parse_config(text).unwrap_err();
+            assert!(err.contains(bad), "missing {bad} in {err}");
+        }
+
+        let ok = "a".repeat(31);
+        let text = format!("auto: true\nrules:\n  - path: {ok}\n    action: log\n");
+        let config = parse_config(&text).unwrap();
+        assert_eq!(config.rules[0].path, ok);
+        assert_eq!(config.rules[0].action, RuleAction::Log);
+
+        let bad = "b".repeat(32);
+        let text = format!("auto: true\nrules:\n  - path: {bad}\n    action: deny\n");
+        let err = parse_config(&text).unwrap_err();
+        assert!(err.contains(&bad), "{err}");
+
+        let mut over = String::from("auto: true\nrules:\n");
+        for index in 0..=64 {
+            over.push_str(&format!("  - path: c{index}\n    action: log\n"));
+        }
+        let err = parse_config(&over).unwrap_err();
+        assert!(err.contains("64"), "{err}");
+
+        let text = "auto: true\nrules:\n  - path: work\n    action: kill\n";
+        let config = parse_config(text).unwrap();
+        assert_eq!(config.rules[0].action, RuleAction::Kill);
+    }
+
+    #[test]
+    fn policy_components_do_not_become_rules() {
+        let text = "\
+auto: true
+policy:
+  sensitive_components: [\".ssh\"]
+rules:
+  - path: work
+    action: kill
+";
+        let config = parse_config(text).unwrap();
+        assert!(config.rules.iter().all(|rule| rule.path != ".ssh"));
+        let run = resolve(Some(config), FlagSet::default()).unwrap();
+        assert_eq!(
+            resolve_action("/home/a/.ssh/config", &run.rules, false, true),
+            None
+        );
+        match run.policy {
+            PolicySource::Inline(policy) => {
+                assert_eq!(policy.sensitive_components, vec![".ssh".to_string()]);
+                assert!(policy.sensitive_basenames.is_empty());
+            }
+            other => panic!("expected inline policy, got {other:?}"),
+        }
     }
 
     #[test]
@@ -377,6 +563,7 @@ mod tests {
         let run = resolve(Some(file), selector_flags()).unwrap();
         assert!(!run.enforce);
         assert!(!run.auto);
+        assert!(run.rules.is_empty());
         assert_eq!(run.pids, vec![10]);
         assert_eq!(run.emit, EmitMode::Default);
         assert!(run.log_file.is_none());

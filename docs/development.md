@@ -38,7 +38,7 @@ Workspace dependency pins are in the root `Cargo.toml`: `aya` 0.14.0, `aya-build
 ./scripts/check.sh
 ```
 
-`./scripts/check.sh` is the fast check. It does not load eBPF and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which of those alerts `--enforce` would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/example.yml` compiled in, `configs/config.yml` parsed by `parse_config`, a missing file uses the example, and a selector flag ignores a file that sets `enforce`), and the terminal frame strings (one plain operations-log record, a Watching row that contains `attached`, a deny row with process and path, stable banner width, no ANSI). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
+`./scripts/check.sh` is the fast check. It does not load eBPF, does not attach the LSM programs, and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which of those alerts `--enforce` would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/example.yml` compiled in, `configs/config.yml` parsed by `parse_config`, the nine `deny` rules, a missing file uses the example, a selector flag ignores a file that sets `enforce` and `rules`, and a bad rule path refuses to parse), the stricter-action function (`resolve_action`), the deny-layout BTF check, and the terminal frame strings (one plain operations-log record, a Watching row that contains `attached`, a deny row with process and path, stable banner width, no ANSI). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
 
 The live check needs the release binary and root:
 
@@ -82,19 +82,20 @@ asprey/src/status_out.rs   /dev/tty status row; latest sample for the frame
 asprey/src/load.rs         embedded object, PROBES, TRACKED / STATS / EVENTS
 asprey/build.rs            aya_build::build_ebpf
 asprey-common/src/lib.rs   Event, TrackedProc, Counters, offsets, kind numbers
-asprey-ebpf/src/main.rs    tracepoint bodies
+asprey-ebpf/src/main.rs    tracepoint bodies and the three deny LSM hooks
 asprey-ebpf/build.rs       bpf-linker must be on PATH
 asprey-core/src/lib.rs     private mods, public re-exports
 asprey-core/src/policy.rs  schema, built-in lists, Policy::alerts
-asprey-core/src/enforce.rs gate for `--enforce` (sensitive_path only)
+asprey-core/src/rules.rs   component rules and `resolve_action`
+asprey-core/src/enforce.rs gate for a resolved `kill`
 asprey-core/src/observe.rs JSON line, noise filter, EmitMode
 asprey-core/src/proctree.rs ancestry, pid reuse, prune
 asprey-core/src/discover.rs /proc scan and selector
 asprey-core/src/agents.rs   built-in agent catalog for `--auto` and the installed-path report
 asprey-core/src/track.rs   keep, stamp, and remove plans for TRACKED
 asprey-core/src/decode.rs  sockaddr formatting
-asprey-core/src/layout.rs  tracefs offset check
-asprey-core/src/config.rs  boot file, example fallback, flag override (`parse_config`, `load_boot_config`, `resolve`)
+asprey-core/src/layout.rs  tracefs offset check and the deny-hook BTF offsets
+asprey-core/src/config.rs  boot file, `rules`, example fallback, flag override (`parse_config`, `load_boot_config`, `resolve`)
 asprey-core/src/status.rs  status source (sample) and the line text
 asprey-core/src/report.rs  plain terminal frame, panels, and the operations-log line
 ```

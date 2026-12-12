@@ -1,6 +1,6 @@
 # Boot-file rework
 
-This file is a plan. The tree does not do this yet. Current behavior is [usage.md](usage.md), [events-and-detection.md](events-and-detection.md), and [architecture.md](architecture.md). When this plan is implemented, those guides, the root [README](../README.md), and [AGENT.md](../AGENT.md) are updated in the same change. Until that change lands, those files stay the source of truth.
+This file is the plan for component rules and the deny hooks. That change has landed. Current behavior is [usage.md](usage.md), [events-and-detection.md](events-and-detection.md), and [architecture.md](architecture.md). Those guides, the root [README](../README.md), and [AGENT.md](../AGENT.md) are the source of truth.
 
 The plan adds per-component actions to `/etc/asprey/config.yml`. A rule names one path component and one action: `deny`, `kill`, or `log`. The shipped file sets the nine credential components to `deny`.
 

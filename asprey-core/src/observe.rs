@@ -8,7 +8,7 @@
 use asprey_common::{Event, KIND_CONNECT, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_OPEN, kind_name};
 
 use crate::decode::{bytes_to_string, format_sockaddr};
-use crate::policy::{Alert, Policy, Severity, basename, max_severity};
+use crate::policy::{ALERT_SENSITIVE_PATH, Alert, Policy, Severity, basename, max_severity};
 use crate::proctree::{ProcTree, TreeUpdate};
 
 pub const INTEREST_HIGH: &str = "high";
@@ -111,6 +111,18 @@ pub fn interpret(
         target,
         updates,
     }
+}
+
+/// A component rule matched. The alert is `sensitive_path` at high severity
+/// for `deny`, `kill`, and `log`, and the event is not noise, so every emit
+/// mode writes it.
+pub fn record_component_match(observation: &mut Observation) {
+    if !observation.alerts.contains(&ALERT_SENSITIVE_PATH) {
+        observation.alerts.push(ALERT_SENSITIVE_PATH);
+    }
+    observation.severity = Some(Severity::High);
+    observation.interest = INTEREST_HIGH;
+    observation.emit = true;
 }
 
 pub fn to_json_line(event: &Event, observation: &Observation) -> String {

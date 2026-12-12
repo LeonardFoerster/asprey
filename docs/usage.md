@@ -24,7 +24,7 @@ With no selector flag, Asprey reads `/etc/asprey/config.yml`. A missing file use
 | `--status-ms <N>` | `200` | During a burst, how often a watching detail may be redrawn, in milliseconds. Values below 50 are raised to 50. With `--status`, the ring poll is `min(effective N, 200)` instead of 200. |
 | `--status-idle-ms <N>` | `2000` | Quiet time before the line returns to idle. Values below 200 are raised to 200. |
 | `--status-hold-ms <N>` | `5000` | How long an alert or blocked reason stays on the line. Values below 200 are raised to 200. |
-| `--enforce` | off on a flag-only run | On a `sensitive_path` hit, send `SIGKILL` to that thread group. A selector-flag run is off unless this flag is set. The example and the shipped boot file set `enforce: true`. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
+| `--enforce` | off on a flag-only run | On a flag-only run, send `SIGKILL` on a built-in `sensitive_path` hit. A boot-file `kill` rule signals without this flag. `deny` is only available when the boot file was read. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
 
 Passing none of `--pid`, `--name`, `--cgroup`, and `--auto` reads `/etc/asprey/config.yml` before `/dev/tty` is opened. A missing file uses the example and later logs `config source=example`. An unreadable file exits with `read /etc/asprey/config.yml: …` and `Refusing to attach`. An invalid file exits with `parse /etc/asprey/config.yml: …` and `Refusing to attach`. Neither of those attaches. `--status` with no controlling terminal exits with `open /dev/tty: …; --status needs a controlling terminal` and does not attach.
 
@@ -39,9 +39,28 @@ auto: true
 alerts_only: true
 enforce: true
 log_file: /var/log/asprey/events.json
+rules:
+  - path: .ssh
+    action: deny
+  - path: .aws
+    action: deny
+  - path: .gnupg
+    action: deny
+  - path: .netrc
+    action: deny
+  - path: .kube
+    action: deny
+  - path: .docker
+    action: deny
+  - path: .azure
+    action: deny
+  - path: .password-store
+    action: deny
+  - path: .secrets
+    action: deny
 ```
 
-That follows the built-in catalog, appends alert JSON to the log file, and kills on `sensitive_path`. Stderr goes to the systemd journal when the service runs. `--status` is omitted, so the service does not open `/dev/tty`.
+That follows the built-in catalog, appends alert JSON to the log file, and denies those nine components inside the syscall. `enforce: true` still kills a built-in `sensitive_path` that is not one of those components, such as `id_ed25519`. Stderr goes to the systemd journal when the service runs. `--status` is omitted, so the service does not open `/dev/tty`. A file that omits `rules` matches no component. It does not fall back to the built-in nine. Do not copy this file to `/etc/asprey/config.yml` until a root start has attached the deny hooks.
 
 Omitted rule lists mean the built-in policy. A `policy:` section uses the same field names as `policies/default.json` and replaces those lists. It does not merge. Unknown keys fail the parse. `pid`, `name`, and `cgroup` are lists. `pid: [0]` and an empty name or cgroup are rejected. A file with no selector exits with `config selector is empty; set auto, pid, name, or cgroup`.
 
@@ -137,7 +156,13 @@ sudo RUST_LOG=warn ./target/release/asprey --pid <agent-pid>
 
 ## Enforcement
 
-`--enforce` is off unless you set it. The probes do not change. JSON stays `"v": 2` and gains no field for the kill. Detection is unchanged. The decision runs in the daemon after `interpret`, because the tracepoints are `sys_enter` and their return value does not fail the syscall.
+JSON stays `"v": 2` and gains no field for the kill or the denial. A component match is still `sensitive_path`.
+
+A boot file may list `rules`. Each entry is `path` and `action`. `path` is one whole component, at most 31 bytes, with no slash. `action` is `deny`, `kill`, or `log`. `deny` beats `kill`, and `kill` beats `log`. Unknown keys, an unknown action, a duplicate path, an empty path, `.`, `..`, a slash, or a name longer than 31 bytes refuse to attach. The list holds at most 64 entries. The shipped file denies `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, and `.secrets`.
+
+`deny` returns `EPERM` from `lsm_file_open`, `lsm_bprm_check`, or `lsm_sk_connect` when the task is in `TRACKED` and a dentry name or a unix path component is in `DENY_COMP`. The process stays up. The ring record was already emitted at `sys_enter`. The daemon logs `denied action=deny errno=EPERM` with the same pid, tid, ppid, comm, target, and ancestors fields as the `enforced` line, then the `detection` line. It does not call `terminate_group`. `events_enforced` does not increase. With `--status`, the row is `BLOCKED`. A kernel whose `/sys/kernel/security/lsm` has no `bpf`, or a deny program that fails to load, refuses to attach. A file whose rules are only `kill` and `log` does not require BPF LSM. A flag-only run never denies. `scripts/smoke.sh` is a flag run.
+
+`kill` and `log` do not fail the syscall. The decision runs in the daemon after `interpret`.
 
 ### How to enable it
 
@@ -149,7 +174,7 @@ Startup always logs one info line. With the flag it is `enforce=terminate class=
 
 ### What the first version terminates
 
-The daemon calls `kill(pid, SIGKILL)` on the thread-group id in the event (`pid`, not `tid`). The whole thread group is signaled. It does this only when `alerts` contains `sensitive_path`:
+The daemon calls `kill(pid, SIGKILL)` on the thread-group id in the event (`pid`, not `tid`) when the resolved action is `kill`. The whole thread group is signaled. A component `kill` does not consult `--enforce`. A built-in `sensitive_path` from a basename, prefix, suffix, or component path is `kill` only when `enforce` is on, and `log` when it is off:
 
 | Event | Terminated |
 | --- | --- |
@@ -169,7 +194,7 @@ On success, stderr gets a warn line:
 enforced action=kill signal=KILL pid=… tid=… ppid=… comm=… target=… ancestors=…
 ```
 
-`events_enforced` on the counter line counts those successes. With `--status`, the row becomes `BLOCKED` for `--status-hold-ms` and outranks `ALERT`. The detail is `blocked access to …` for an open, `blocked exec of …` for an exec, `blocked connect to …` for a unix connect, or `blocked sensitive path` when the target is empty. `HOME` is shortened the same way as an alert. Another successful kill replaces that text and restarts the hold. A later alert that was not a kill does not replace it until the block hold ends. After the hold, the row follows the usual idle and alert rules. The blocked event itself does not also arm `ALERT`.
+`events_enforced` on the counter line counts those `SIGKILL` successes. A `deny` is not counted. With `--status`, a `deny` or a successful kill becomes `BLOCKED` for `--status-hold-ms` and outranks `ALERT`. The detail is `blocked access to …` for an open, `blocked exec of …` for an exec, `blocked connect to …` for a unix connect, or `blocked sensitive path` when the target is empty. `HOME` is shortened the same way as an alert. Another successful kill replaces that text and restarts the hold. A later alert that was not a kill does not replace it until the block hold ends. After the hold, the row follows the usual idle and alert rules. The blocked event itself does not also arm `ALERT`.
 
 ### Fail-safe behavior
 
@@ -438,7 +463,7 @@ enforce=off
 attached; watching for agent activity
 ```
 
-`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `terminate class=sensitive_path` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key, and those lines come before `attached`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged.
+`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `terminate class=sensitive_path` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key, and those lines come before `attached`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A `deny` logs `denied action=deny errno=EPERM` at warn, before the `detection` line, and does not increment `events_enforced`. A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged. Each boot-file rule logs `rule path=… action=…` after the `enforce` line and before the tracefs check. On a boot-file run the policy line's `components` count is 0, because that list was cleared and the rules are the component source.
 
 ### Counters
 
@@ -485,7 +510,7 @@ The tracker does not run the policy again. `interpret` already called `Policy::a
 
 | Phase | Signal |
 | --- | --- |
-| `BLOCKED` | `--enforce` terminated the process on `sensitive_path`. The reason stays for `--status-hold-ms` and outranks `ALERT`. |
+| `BLOCKED` | A `deny`, or a `kill` that sent `SIGKILL`. The reason stays for `--status-hold-ms` and outranks `ALERT`. |
 | `ALERT` | `severity` is high and the process was not terminated. Today that is `sensitive_path` without a successful kill, or `metadata_endpoint`. The reason stays for `--status-hold-ms` after the latest such event. |
 | `WATCHING` | Any other attributed event, including medium `unexpected_exec` and `unusual_connect`, fork, exit, ordinary opens, and noise opens, while the idle window still covers the last event. |
 | `IDLE` | No attributed event inside `--status-idle-ms`. A malformed ring record is not an event. |
@@ -496,7 +521,7 @@ A high-severity event that did not terminate the process starts or replaces the 
 | --- | --- | --- |
 | `IDLE` | The monitor is attached and no attributed event arrived within `--status-idle-ms` | `no recent activity` |
 | `WATCHING` | An attributed event arrived, and no high-severity reason is being held | The latest non-noise action, such as `read /tmp/notes.txt`, `exec /usr/bin/git`, `connect 1.2.3.4:443`, or `fork bash` |
-| `BLOCKED` | `--enforce` killed the process, and that kill is still inside `--status-hold-ms` | `blocked access to ~/.ssh/id_rsa`, `blocked exec of …`, or `blocked connect to …` |
+| `BLOCKED` | A `deny` or a successful `kill` is still inside `--status-hold-ms` | `blocked access to ~/.ssh/id_rsa`, `blocked exec of …`, or `blocked connect to …` |
 | `ALERT` | The latest high-severity event is still inside `--status-hold-ms` | A short reason, such as `accessed ~/.ssh/id_rsa` |
 
 High severity is `sensitive_path` and `metadata_endpoint`. Medium severity (`unexpected_exec`, `unusual_connect`) stays `WATCHING`. The reason is chosen from the alerts on that event:
@@ -536,7 +561,7 @@ The first paint is after `attached; watching for agent activity` and after the e
 
 **Review later.** `--log-file /tmp/asprey.json` appends JSON. Grep or parse `alerts` and `ancestors`. Stderr is not in that file. Redirect it yourself if you want the detection lines saved: `2>/tmp/asprey.err`.
 
-**Glance at the terminal.** `--status`, usually with `--log-file`, so the JSON text is not printed on the row. `IDLE` means the agent has been quiet. `ALERT` names the path or address. `BLOCKED` means `--enforce` killed the process. Ctrl-C finishes the row, then prints the counters.
+**Glance at the terminal.** `--status`, usually with `--log-file`, so the JSON text is not printed on the row. `IDLE` means the agent has been quiet. `ALERT` names the path or address. `BLOCKED` means a `deny` or a `kill`. Ctrl-C finishes the row, then prints the counters.
 
 **Stop a sensitive-path access.** `--enforce`, usually with `--log-file` and `--status`. See [Enforcement](#enforcement). The process that touched the path is killed. Metadata connects and medium alerts are not.
 

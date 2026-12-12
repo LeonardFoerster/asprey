@@ -1,6 +1,6 @@
-//! Userspace logic that does not need a kernel. Policy, the process tree,
-//! `/proc` discovery, track-map plans, and event decoding live here so they
-//! can be tested without `CAP_BPF`.
+//! Userspace logic that does not need a kernel. Policy, component rules, the
+//! process tree, `/proc` discovery, track-map plans, and event decoding live
+//! here so they can be tested without `CAP_BPF`.
 
 mod agents;
 mod config;
@@ -12,6 +12,7 @@ mod observe;
 mod policy;
 mod proctree;
 mod report;
+mod rules;
 mod status;
 mod track;
 
@@ -28,8 +29,10 @@ pub use discover::{
     ProcInfo, Selector, TrackedSeed, list_briefs, parse_proc_stat, read_info, select_tree, task_dir,
 };
 pub use enforce::{EnforceAction, EnforceGate, enforce_gate, enforcement_action};
-pub use layout::validate_trace_formats;
-pub use observe::{EmitMode, INTEREST_NOISE, Observation, interpret, to_json_line};
+pub use layout::{validate_deny_layout, validate_trace_formats};
+pub use observe::{
+    EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
+};
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,
     Alert, Policy, Severity,
@@ -39,6 +42,9 @@ pub use report::{
     FRAME_HISTORY, FRAME_MIN_COLS, FRAME_MIN_ROWS, FrameInput, Report, ReportFields, ReportKind,
     ReportTone, TerminalFrame, format_report_line, panel_body, terminal_activity_row,
     terminal_frame, terminal_panel, terminal_width,
+};
+pub use rules::{
+    ComponentRule, RuleAction, RuleDecision, component_path, resolve_action, resolve_decision,
 };
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
@@ -54,8 +60,9 @@ mod tests {
     use asprey_common::{Event, KIND_CONNECT, KIND_FORK, KIND_OPEN};
 
     use crate::{
-        EmitMode, EnforceAction, INTEREST_NOISE, Observation, Policy, ProcTree, StatusEvent,
-        StatusPhase, StatusTracker, enforcement_action, interpret, to_json_line,
+        ALERT_SENSITIVE_PATH, ComponentRule, EmitMode, EnforceAction, INTEREST_NOISE, Observation,
+        Policy, ProcTree, RuleDecision, StatusEvent, StatusPhase, StatusTracker, component_path,
+        enforcement_action, interpret, record_component_match, resolve_decision, to_json_line,
     };
 
     const IDLE: Duration = Duration::from_millis(2_000);
@@ -137,8 +144,10 @@ mod tests {
     }
 
     /// `blocked` is the caller's kill result. This test does not call `kill`.
-    fn finish(event: &Event, observation: &Observation, blocked: bool) -> Pipeline {
-        let action = enforcement_action(&observation.alerts);
+    /// Flag run: no component rules, built-in lists, `enforce` on.
+    /// `blocked` is the caller's kill result. This test does not call `kill`.
+    fn finish(event: &Event, observation: &mut Observation, blocked: bool) -> Pipeline {
+        let action = flag_run_action(event, observation);
         let json = to_json_line(event, observation);
         let phase = observe_phase(event, observation, blocked);
         Pipeline {
@@ -150,22 +159,46 @@ mod tests {
         }
     }
 
+    fn flag_run_action(event: &Event, observation: &mut Observation) -> Option<EnforceAction> {
+        decide(event, observation, &[], true)
+    }
+
+    fn decide(
+        event: &Event,
+        observation: &mut Observation,
+        rules: &[ComponentRule],
+        enforce: bool,
+    ) -> Option<EnforceAction> {
+        let builtin_sensitive = observation.alerts.contains(&ALERT_SENSITIVE_PATH);
+        let decision = match component_path(event.kind, &observation.target) {
+            Some(path) => resolve_decision(path, rules, builtin_sensitive, enforce),
+            None => RuleDecision {
+                action: None,
+                component_hit: false,
+            },
+        };
+        if decision.component_hit {
+            record_component_match(observation);
+        }
+        enforcement_action(decision.action)
+    }
+
     fn daemon_step(event: &Event, blocked: bool) -> Pipeline {
         let mut tree = ProcTree::new();
-        let observation = interpret(&mut tree, &Policy::builtin(), event, EmitMode::Default);
-        finish(event, &observation, blocked)
+        let mut observation = interpret(&mut tree, &Policy::builtin(), event, EmitMode::Default);
+        finish(event, &mut observation, blocked)
     }
 
     #[test]
     fn pipeline_matches_daemon_order() {
         let open = open_path(b"/home/a/.ssh/config");
         let mut tree = ProcTree::new();
-        let observation = interpret(&mut tree, &Policy::builtin(), &open, EmitMode::Default);
+        let mut observation = interpret(&mut tree, &Policy::builtin(), &open, EmitMode::Default);
         assert!(!observation.updates.is_empty());
         assert_eq!(observation.alerts, vec!["sensitive_path"]);
 
-        let killed = finish(&open, &observation, true);
-        let alerted = finish(&open, &observation, false);
+        let killed = finish(&open, &mut observation, true);
+        let alerted = finish(&open, &mut observation, false);
         assert!(killed.saw_tree_update);
         assert_eq!(killed.alerts, vec!["sensitive_path"]);
         assert_eq!(alerted.alerts, vec!["sensitive_path"]);

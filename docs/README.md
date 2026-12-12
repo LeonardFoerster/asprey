@@ -10,4 +10,4 @@
 | [../TODO.md](../TODO.md) | Open task cards for one agent session |
 | [rework_config.md](rework_config.md) | Planned boot-file rework. Not current behavior |
 
-The root [README](../README.md) is the short overview and quick start. These guides describe the tree as it is, except [rework_config.md](rework_config.md), which is a plan. They do not describe a policy language, a UI, or non-Linux targets. `--enforce` is the only enforcement path in the tree today.
+The root [README](../README.md) is the short overview and quick start. These guides describe the tree as it is. [rework_config.md](rework_config.md) is the plan that added component rules and the deny hooks; the guides are the source of truth for what landed. They do not describe a policy language, a UI, or non-Linux targets. `deny` fails the call from a BPF LSM hook. `kill` is the userspace `SIGKILL`.

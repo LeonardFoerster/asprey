@@ -1,26 +1,25 @@
-//! Decide when a detection becomes an enforcement action.
+//! Decide when a resolved action becomes a userspace signal.
 //!
-//! Tracepoints run at `sys_enter` and their return value does not fail the
-//! syscall, so the daemon applies the decision after `interpret`. The only
-//! action is to terminate the offending thread group. Medium alerts and
-//! metadata connects stay observations.
+//! `kill` is applied after `interpret`, because the tracepoints run at
+//! `sys_enter` and cannot fail the syscall. `deny` returns `EPERM` from the
+//! LSM hook and does not signal. `log`, metadata connects, and medium alerts
+//! stay observations.
 
-use crate::policy::ALERT_SENSITIVE_PATH;
+use crate::rules::RuleAction;
 
 /// What the daemon should do with one interpreted event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnforceAction {
-    /// `sensitive_path` on an open, exec, or unix connect.
+    /// A resolved `kill`. The daemon calls `terminate_group`.
     Terminate,
 }
 
-/// High-severity credential paths are the only enforced class.
-/// Metadata addresses and medium alerts are left as alerts.
-pub fn enforcement_action(alerts: &[&str]) -> Option<EnforceAction> {
-    if alerts.contains(&ALERT_SENSITIVE_PATH) {
-        Some(EnforceAction::Terminate)
-    } else {
-        None
+/// `kill` is the only action that signals. `deny` is already decided in the
+/// kernel, and `log` stays an alert.
+pub fn enforcement_action(action: Option<RuleAction>) -> Option<EnforceAction> {
+    match action {
+        Some(RuleAction::Kill) => Some(EnforceAction::Terminate),
+        Some(RuleAction::Deny | RuleAction::Log) | None => None,
     }
 }
 
@@ -61,38 +60,50 @@ pub fn enforce_gate(
 
 #[cfg(test)]
 mod tests {
+    use asprey_common::{KIND_CONNECT, KIND_EXEC, KIND_OPEN};
+
     use super::*;
-    use crate::policy::{ALERT_METADATA_ENDPOINT, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT};
+    use crate::policy::{ALERT_SENSITIVE_PATH, Policy};
+    use crate::rules::{ComponentRule, component_path, resolve_action};
 
     #[test]
-    fn sensitive_path_terminates() {
+    fn only_kill_terminates() {
         assert_eq!(
-            enforcement_action(&[ALERT_SENSITIVE_PATH]),
+            enforcement_action(Some(RuleAction::Kill)),
             Some(EnforceAction::Terminate)
         );
-        assert_eq!(
-            enforcement_action(&[ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC]),
-            Some(EnforceAction::Terminate)
-        );
+        assert_eq!(enforcement_action(Some(RuleAction::Deny)), None);
+        assert_eq!(enforcement_action(Some(RuleAction::Log)), None);
+        assert_eq!(enforcement_action(None), None);
     }
 
     #[test]
-    fn other_alerts_stay_observations() {
-        assert_eq!(enforcement_action(&[]), None);
-        assert_eq!(enforcement_action(&[ALERT_METADATA_ENDPOINT]), None);
-        assert_eq!(enforcement_action(&[ALERT_UNEXPECTED_EXEC]), None);
-        assert_eq!(enforcement_action(&[ALERT_UNUSUAL_CONNECT]), None);
+    fn component_log_does_not_terminate_when_enforce_is_on() {
+        let rules = [ComponentRule {
+            path: ".ssh".to_string(),
+            action: RuleAction::Log,
+        }];
+        let action = resolve_action("/home/a/.ssh/config", &rules, false, true);
+        assert_eq!(action, Some(RuleAction::Log));
+        assert_eq!(enforcement_action(action), None);
     }
 
+    /// Flag run: empty rules, built-in lists, `enforce` on. A component
+    /// `kill` is not modeled here.
     #[test]
     fn builtin_alerts_terminate_only_sensitive_paths() {
-        let policy = crate::policy::Policy::builtin();
+        let policy = Policy::builtin();
         let decide = |kind, target: &str| {
             let alerts = policy.alerts(kind, target);
-            let codes: Vec<&str> = alerts.iter().map(|alert| alert.code).collect();
-            enforcement_action(&codes)
+            let builtin = alerts
+                .iter()
+                .any(|alert| alert.code == ALERT_SENSITIVE_PATH);
+            let action = match component_path(kind, target) {
+                Some(path) => resolve_action(path, &[], builtin, true),
+                None => None,
+            };
+            enforcement_action(action)
         };
-        use asprey_common::{KIND_CONNECT, KIND_EXEC, KIND_OPEN};
         assert_eq!(
             decide(KIND_OPEN, "/home/a/.ssh/config"),
             Some(EnforceAction::Terminate)

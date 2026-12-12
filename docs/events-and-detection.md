@@ -1,6 +1,6 @@
 # Events and detection
 
-Asprey records seven tracepoints and classifies them in userspace. The probes do not decide whether something is sensitive. `Policy::alerts` does, after the path or the socket address has been turned into a string. Fork and exit never alert. A hit does not fail the syscall. With `--enforce`, a `sensitive_path` hit then sends `SIGKILL` to that thread group. Other alerts stay observations.
+Asprey records seven tracepoints and classifies them in userspace. The tracepoints do not decide whether something is sensitive. `Policy::alerts` and `resolve_action` do, after the path or the socket address has been turned into a string. Fork and exit never alert. A `deny` rule fails the open, exec, or unix connect from a BPF LSM hook, which walks kernel dentry names or the unix socket path. `kill` and `log` use the syscall string and do not fail the call. With a resolved `kill`, Asprey sends `SIGKILL` to that thread group. Other alerts stay observations.
 
 The built-in lists below are `Policy::builtin()` and [`policies/default.json`](../policies/default.json). Passing `--policy` replaces them. The file schema is in [usage.md](usage.md).
 
@@ -43,18 +43,18 @@ Four codes exist.
 
 ## What `--enforce` terminates
 
-The flag is off unless set. `enforcement_action` returns terminate only when the alert list contains `sensitive_path`. The daemon then sends `SIGKILL` to the thread-group id. How to turn it on, the fallback reasons, and the manual check are in [usage.md](usage.md).
+`enforcement_action` returns terminate only when the resolved action is `kill`. A component rule supplies `deny`, `kill`, or `log`. A built-in `sensitive_path` from a matcher other than the component list is `kill` when `enforce` is on and `log` when it is off. On a boot-file run the component list is the file's `rules`, not `sensitive_components`. The daemon sends `SIGKILL` for `kill` and does not signal for `deny` or `log`. How to turn a flag-run kill on, the fallback reasons, and the manual check are in [usage.md](usage.md).
 
-| Alert | Enforced |
+| Alert | Action |
 | --- | --- |
-| `sensitive_path` on `open` | yes, `SIGKILL` |
-| `sensitive_path` on `exec` | yes, including when `unexpected_exec` is also set |
-| `sensitive_path` on a unix `connect` | yes |
+| component rule `deny` on an open, exec, or unix connect | `EPERM` from the LSM hook. No `SIGKILL`. The alert is still `sensitive_path` |
+| component rule `kill`, or a built-in `sensitive_path` with `enforce` on | `SIGKILL`, including when `unexpected_exec` is also set |
+| component rule `log`, or a built-in `sensitive_path` with `enforce` off | detection only |
 | `metadata_endpoint` | no |
 | `unexpected_exec` alone | no |
 | `unusual_connect` | no |
 
-Fork and exit never alert, so they are not enforced. Tree updates are logged before the kill decision. The `enforced` line is logged before the `detection` line. A failed `kill` leaves the event as a normal high-severity detection. The JSON line is not changed. The status row is `BLOCKED` only after the signal is sent. Another successful kill replaces that `BLOCKED` text and restarts the hold. A high-severity event that was not killed does not replace it. The path that is matched is still the syscall string, so the gaps below apply to the kill as well as to the alert.
+`deny` matches kernel dentry names for open and exec, at most 40 names, and the unix socket path for connect. `kill` and `log` match the syscall string. A symlink into `.ssh` fails the `deny` hook even when the syscall string does not contain `.ssh`. A bind mount whose dentry names are not the component can miss. An abstract unix socket does not match. Fork and exit never alert, so they are not enforced. Tree updates are logged before the action. The `denied` or `enforced` line is logged before the `detection` line. A failed `kill` leaves the event as a normal high-severity detection. The JSON line is not changed. The status row is `BLOCKED` after a `deny` or a successful signal. Another blocked event replaces that text and restarts the hold. A high-severity event that was not blocked does not replace it. The syscall-string gaps below apply to `kill` and `log`.
 
 ### Path rules
 

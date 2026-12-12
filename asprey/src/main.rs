@@ -19,12 +19,14 @@ use std::time::{Duration, Instant};
 
 use asprey_common::{TrackedProc, kind_name};
 use asprey_core::{
-    BOOT_CONFIG_PATH, EmitMode, EnforceGate, FlagSet, INTEREST_NOISE, Policy, PolicySource,
-    ProcSnapshot, ProcTree, ReconcilePlan, SeedEdit, Selector, Severity, StatusEvent,
-    StatusTracker, TrackedSeed, TreeUpdate, enforce_gate, enforcement_action, event_from_bytes,
+    ALERT_SENSITIVE_PATH, BOOT_CONFIG_PATH, EmitMode, EnforceAction, EnforceGate, FlagSet,
+    INTEREST_NOISE, Policy, PolicySource, ProcSnapshot, ProcTree, ReconcilePlan, RuleAction,
+    RuleDecision, SeedEdit, Selector, Severity, StatusEvent, StatusTracker, TrackedSeed,
+    TreeUpdate, component_path, enforce_gate, enforcement_action, event_from_bytes,
     include_known_agents, installed_agents, interpret, known_agent_ids, list_briefs,
     load_boot_config, parse_proc_stat, plan_reconcile, plan_sync_seed, read_info,
-    read_install_entries, resolve, select_tree, task_dir, to_json_line, validate_trace_formats,
+    read_install_entries, record_component_match, resolve, resolve_decision, select_tree, task_dir,
+    to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -131,7 +133,9 @@ fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
     let flags = flag_set(&opt);
     // A selector flag is a one-off run and skips the boot file and the
-    // example, including when either would turn enforcement on.
+    // example, including when either would turn enforcement on. That run
+    // keeps the built-in component list. A boot-file run does not.
+    let from_boot = !flags.selector_present;
     let boot = if flags.selector_present {
         None
     } else {
@@ -181,11 +185,17 @@ fn main() -> anyhow::Result<()> {
     };
     let emit_mode = run.emit;
 
-    let policy = match &run.policy {
+    let mut policy = match &run.policy {
         PolicySource::Path(path) => Policy::load(path).map_err(anyhow::Error::msg)?,
         PolicySource::Inline(policy) => policy.clone(),
         PolicySource::Builtin => Policy::builtin(),
     };
+    if from_boot {
+        // The file's rules are the only component source. A `policy:` section
+        // or `--policy` cannot put this list back. Basenames, suffixes, and
+        // the other lists stay.
+        policy.sensitive_components.clear();
+    }
     if from_example {
         log::info!("config source=example");
     }
@@ -211,15 +221,25 @@ fn main() -> anyhow::Result<()> {
             "off"
         }
     );
+    if !run.rules.is_empty() {
+        for rule in &run.rules {
+            log::info!(
+                "rule path={} action={}",
+                flat(&rule.path),
+                rule.action.as_str()
+            );
+        }
+    }
     if run.auto {
         log::info!("auto agents={}", known_agent_ids());
     }
     log_installed_agents();
 
     ensure_trace_layout()?;
-    let mut probe = load::load()?;
+    let attach_lsm = run.rules.iter().any(|rule| rule.action == RuleAction::Deny);
+    let mut probe = load::load(attach_lsm)?;
+    load::fill_deny(&mut probe, &run.rules)?;
     let mut tree = ProcTree::new();
-    let enforce = run.enforce;
     let mut output = EventOut::open(run.log_file.as_deref())?;
     let our_pid = process::id();
     let running = Arc::new(AtomicBool::new(true));
@@ -276,44 +296,69 @@ fn main() -> anyhow::Result<()> {
             };
             {
                 metrics.received = metrics.received.wrapping_add(1);
-                let observation = interpret(&mut tree, &policy, &event, emit_mode);
+                let mut observation = interpret(&mut tree, &policy, &event, emit_mode);
                 log_updates(&observation.updates);
-                // Enforcement decision point. The probes are sys_enter
-                // tracepoints, so they cannot fail the syscall. `--enforce`
-                // terminates the offending thread group here, after policy
-                // has classified the path. If the signal cannot be applied,
-                // the event stays an ordinary alert and the reason is logged.
-                let blocked = if enforce && enforcement_action(&observation.alerts).is_some() {
-                    match terminate_group(&mut probe, proc_root, event.pid, our_pid) {
-                        Ok(()) => {
-                            metrics.enforced = metrics.enforced.wrapping_add(1);
-                            log::warn!(
-                                "enforced action=kill signal=KILL pid={} tid={} ppid={} comm={} target={} ancestors={}",
-                                event.pid,
-                                event.tid,
-                                event.ppid,
-                                flat(&observation.comm),
-                                flat(&observation.target),
-                                flat(&observation.ancestors)
-                            );
-                            true
-                        }
-                        Err(reason) => {
-                            log::warn!(
-                                "enforced fallback=alert-only reason={} pid={} tid={} ppid={} comm={} target={} ancestors={}",
-                                flat(&reason),
-                                event.pid,
-                                event.tid,
-                                event.ppid,
-                                flat(&observation.comm),
-                                flat(&observation.target),
-                                flat(&observation.ancestors)
-                            );
-                            false
+                // `deny` already returned EPERM from the LSM hook. `kill` is
+                // applied here because the tracepoint cannot fail the syscall.
+                // A component `kill` does not consult `enforce`. A built-in
+                // sensitive path is `kill` only when `enforce` is on.
+                let builtin_sensitive = observation.alerts.contains(&ALERT_SENSITIVE_PATH);
+                let decision = match component_path(event.kind, &observation.target) {
+                    Some(path) => {
+                        resolve_decision(path, &run.rules, builtin_sensitive, run.enforce)
+                    }
+                    None => RuleDecision {
+                        action: None,
+                        component_hit: false,
+                    },
+                };
+                if decision.component_hit {
+                    record_component_match(&mut observation);
+                }
+                let blocked = match enforcement_action(decision.action) {
+                    Some(EnforceAction::Terminate) => {
+                        match terminate_group(&mut probe, proc_root, event.pid, our_pid) {
+                            Ok(()) => {
+                                metrics.enforced = metrics.enforced.wrapping_add(1);
+                                log::warn!(
+                                    "enforced action=kill signal=KILL pid={} tid={} ppid={} comm={} target={} ancestors={}",
+                                    event.pid,
+                                    event.tid,
+                                    event.ppid,
+                                    flat(&observation.comm),
+                                    flat(&observation.target),
+                                    flat(&observation.ancestors)
+                                );
+                                true
+                            }
+                            Err(reason) => {
+                                log::warn!(
+                                    "enforced fallback=alert-only reason={} pid={} tid={} ppid={} comm={} target={} ancestors={}",
+                                    flat(&reason),
+                                    event.pid,
+                                    event.tid,
+                                    event.ppid,
+                                    flat(&observation.comm),
+                                    flat(&observation.target),
+                                    flat(&observation.ancestors)
+                                );
+                                false
+                            }
                         }
                     }
-                } else {
-                    false
+                    None if decision.action == Some(RuleAction::Deny) => {
+                        log::warn!(
+                            "denied action=deny errno=EPERM pid={} tid={} ppid={} comm={} target={} ancestors={}",
+                            event.pid,
+                            event.tid,
+                            event.ppid,
+                            flat(&observation.comm),
+                            flat(&observation.target),
+                            flat(&observation.ancestors)
+                        );
+                        true
+                    }
+                    None => false,
                 };
                 if let Some(tracker) = tracker.as_mut() {
                     tracker.observe(
