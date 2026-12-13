@@ -10,7 +10,7 @@ The product, the clap name, the binary, and the crates are named `asprey`. Leave
 - Rust nightly. [`rust-toolchain.toml`](../rust-toolchain.toml) selects channel `nightly`, profile `minimal`, and components `rustfmt`, `clippy`, and `rust-src`. The date is not pinned. aya-build 0.2.1 sets `rust-version` to 1.98.0, which is why the toolchain is nightly rather than stable.
 - `bpf-linker` on `PATH`. `asprey-ebpf/build.rs` panics if it is missing.
 
-Workspace edition is 2024. Resolver is 2. Package version is `0.1.0`. License is `MIT OR Apache-2.0`. There is no `LICENSE` file and no CI configuration.
+Workspace edition is 2024. Resolver is 2. Package version is `0.2.0`. License is `MIT OR Apache-2.0`. There is no `LICENSE` file and no CI configuration.
 
 Release profile sets `panic = "abort"`. The `asprey-ebpf` release package keeps debug info (`debug = 2`), one codegen unit, and does not strip. The loader needs that debug info to read the object's BTF. aya-build always compiles that package with `--release`.
 
@@ -38,7 +38,7 @@ Workspace dependency pins are in the root `Cargo.toml`: `aya` 0.14.0, `aya-build
 ./scripts/check.sh
 ```
 
-`./scripts/check.sh` is the fast check. It does not load eBPF, does not attach the LSM programs, and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which resolved action would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/example.yml` compiled in, `configs/config.yml` parsed by `parse_config`, the nine `deny` rules, a missing file uses the example, a selector flag ignores a file that sets `enforce` and `rules`, and a bad rule path refuses to parse), the stricter-action function (`resolve_action`), the deny-layout BTF check, and the terminal frame strings (one plain operations-log record, a Watching row that contains `attached`, a deny row with process and path, stable banner width, no ANSI). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
+`./scripts/check.sh` is the fast check. It does not load eBPF, does not attach the LSM programs, and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which resolved action would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/example.yml` compiled in, `configs/config.yml` parsed by `parse_config`, the shipped `actions` map, the shipped key-filename `files` denies, the shipped `policy:` section equals `Policy::builtin()`, a missing file uses the example, a selector flag ignores a file that sets `enforce` and `actions`, and a bad rule path refuses to parse), the `actions` map (eight classes, `deny` on components, basenames, and a slash-free `files` entry, mutual exclusion with `rules`, stricter class, deny names), the stricter-action function (`resolve_action`, `resolve_event`), the deny-layout BTF check, the agent board (quiet card, exec line, deny hold, alert does not replace a deny, same-name pid, pid reuse, hint word), and the terminal frame strings (one plain operations-log record, a Watching row that contains `attached`, agent cards with process, path, and pid, an empty panel, stable banner width, no ANSI). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
 
 The live check needs the release binary and root:
 
@@ -86,7 +86,7 @@ asprey-ebpf/src/main.rs    tracepoint bodies and the three deny LSM hooks
 asprey-ebpf/build.rs       bpf-linker must be on PATH
 asprey-core/src/lib.rs     private mods, public re-exports
 asprey-core/src/policy.rs  schema, built-in lists, Policy::alerts
-asprey-core/src/rules.rs   component rules and `resolve_action`
+asprey-core/src/rules.rs   component rules, the `actions` map, `resolve_action`, `resolve_event`
 asprey-core/src/enforce.rs gate for a resolved `kill`
 asprey-core/src/observe.rs JSON line, noise filter, EmitMode
 asprey-core/src/proctree.rs ancestry, pid reuse, prune
@@ -95,8 +95,9 @@ asprey-core/src/agents.rs   built-in agent catalog for `--auto` and the installe
 asprey-core/src/track.rs   keep, stamp, and remove plans for TRACKED
 asprey-core/src/decode.rs  sockaddr formatting
 asprey-core/src/layout.rs  tracefs offset check and the deny-hook BTF offsets
-asprey-core/src/config.rs  boot file, `rules`, example fallback, flag override (`parse_config`, `load_boot_config`, `resolve`)
+asprey-core/src/config.rs  boot file, `rules`, `actions`, example fallback, flag override (`parse_config`, `load_boot_config`, `resolve`)
 asprey-core/src/status.rs  status source (sample) and the line text
+asprey-core/src/board.rs   agent cards for the wide frame (`AgentBoard`, `agent_presence`)
 asprey-core/src/report.rs  plain terminal frame, panels, and the operations-log line
 ```
 
@@ -104,11 +105,11 @@ asprey-core/src/report.rs  plain terminal frame, panels, and the operations-log 
 | --- | --- |
 | CLI, scan loop, stderr, counters | `asprey/src/main.rs` |
 | Keep, stamp, and remove for one `TRACKED` value or one seed | `plan_reconcile` and `plan_sync_seed` in `asprey-core/src/track.rs`. The daemon writes the map and the stderr line. |
-| Tty status row | `asprey/src/status_out.rs` paints. `StatusTracker::sample` in `asprey-core/src/status.rs` is the source. The painter keeps a `StatusCursor`. The wide-terminal frame in `asprey/src/log_out.rs` reads the latest sample and skips that row when it owns the tty. |
+| Tty status row | `asprey/src/status_out.rs` paints. `StatusTracker::sample` in `asprey-core/src/status.rs` is the source. The painter keeps a `StatusCursor`. The wide-terminal frame in `asprey/src/log_out.rs` reads the latest sample and skips that row when it owns the tty. The agents panel is `AgentBoard::sample` in `asprey-core/src/board.rs`. |
 | Attach list, map names, capability error text | `asprey/src/load.rs` |
 | Record layout, kind numbers, offsets, map and ring sizes | `asprey-common/src/lib.rs` |
 | Probe body | `asprey-ebpf/src/main.rs` |
-| Policy schema and built-in lists | `asprey-core/src/policy.rs` and `policies/default.json` |
+| Policy schema and built-in lists | `asprey-core/src/policy.rs`, `policies/default.json`, and the `policy:` section of `configs/example.yml` and `configs/config.yml` |
 | JSON line and noise filter | `asprey-core/src/observe.rs` |
 | New public type | `pub use` it from `asprey-core/src/lib.rs`. The daemon does not reach into private modules. |
 
@@ -116,10 +117,11 @@ asprey-core/src/report.rs  plain terminal frame, panels, and the operations-log 
 
 1. Extend `Policy::builtin` in `asprey-core/src/policy.rs`.
 2. Mirror the same JSON in `policies/default.json`. `shipped_policy_file_matches_builtin` compares them.
-3. Match the case from `Policy::alerts`. Reuse an existing code or add a `pub const` next to `ALERT_*`, and set `Severity` on the `Alert`.
-4. Add a unit test next to the other policy tests.
-5. Run `cargo test -p asprey-core`.
-6. Document the list in [usage.md](usage.md) and the match in [events-and-detection.md](events-and-detection.md).
+3. Mirror the same lists under `policy:` in `configs/example.yml` and `configs/config.yml`. `shipped_policy_matches_builtin` compares them. The shipped `actions` map denies `sensitive_components`, kills suffixes and component paths, and logs the other classes. A file that uses `rules` instead still clears `sensitive_components`, so a denied component on that file belongs under `rules`.
+4. Match the case from `Policy::alerts`. Reuse an existing code or add a `pub const` next to `ALERT_*`, and set `Severity` on the `Alert`.
+5. Add a unit test next to the other policy tests.
+6. Run `cargo test -p asprey-core`.
+7. Document the list in [usage.md](usage.md) and the match in [events-and-detection.md](events-and-detection.md).
 
 A new `Policy` field needs `#[serde(default)]`. Otherwise files that omit the key fail to parse. `deny_unknown_fields` stays. Do not canonicalise paths in the matcher. The syscall string is the input on purpose. Do not put the rule in the kernel.
 
@@ -143,8 +145,9 @@ A new `asprey-core` module is `src/<name>.rs`, a private `mod` in `lib.rs`, and 
 
 Break these only on purpose, and update the test and the docs.
 
-- `policies/default.json` equals `Policy::builtin()`. Missing keys load as empty lists. Unknown keys do not parse.
+- `policies/default.json` equals `Policy::builtin()`. The `policy:` section of `configs/example.yml` and `configs/config.yml` equals that same value. A boot file that omits `policy:` still uses the compiled lists. Missing keys load as empty lists. Unknown keys do not parse.
 - `.ssh` matches as a whole component. `environment` is not an `.env` prefix. `.envrc` is a basename. `/etc/sudoers.bak` is not `/etc/sudoers`. `/etc/sudoers.d/90-cloud` is under `/etc/sudoers.d`. `.config/gh-other` is not `.config/gh`.
+- A slash-free `files` path may be `deny` and is inserted into `DENY_COMP`. A path that contains `/` stays `log` or `kill`. The shipped file denies the key filenames and leaves `credentials` and `secrets.json` as `log`.
 - A connect is a sensitive unix path, else a metadata address, else an unusual port. Localhost on port 4444 is unusual. Port 9 is not.
 - An exec can carry both `sensitive_path` (high) and `unexpected_exec` (medium). `severity` is high.
 - Fork and exit do not alert.

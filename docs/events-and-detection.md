@@ -2,7 +2,7 @@
 
 Asprey records seven tracepoints and classifies them in userspace. The tracepoints do not decide whether something is sensitive. `Policy::alerts` and `resolve_action` do, after the path or the socket address has been turned into a string. Fork and exit never alert. A `deny` rule fails the open, exec, or unix connect from a BPF LSM hook, which walks kernel dentry names or the unix socket path. `kill` and `log` use the syscall string and do not fail the call. With a resolved `kill`, Asprey sends `SIGKILL` to that thread group. Other alerts stay observations.
 
-The built-in lists below are `Policy::builtin()` and [`policies/default.json`](../policies/default.json). Passing `--policy` replaces them. The file schema is in [usage.md](usage.md).
+The lists below are `Policy::builtin()`, [`policies/default.json`](../policies/default.json), and the `policy:` section of [`configs/example.yml`](../configs/example.yml) and [`configs/config.yml`](../configs/config.yml). A boot file that omits `policy:` still uses `Policy::builtin()`. Passing `--policy`, or writing a `policy:` section, replaces the lists and does not merge. A selector-flag run does not read the boot file. The file schema is in [usage.md](usage.md).
 
 ## Monitored events
 
@@ -43,16 +43,17 @@ Four codes exist.
 
 ## What `--enforce` terminates
 
-`enforcement_action` returns terminate only when the resolved action is `kill`. A component rule supplies `deny`, `kill`, or `log`. A built-in `sensitive_path` from a matcher other than the component list is `log`, including when `enforce` is on. On a boot-file run the component list is the file's `rules`, not `sensitive_components`. The daemon sends `SIGKILL` for `kill` and does not signal for `deny` or `log`. How a `kill` rule is written, the fallback reasons, and the manual check are in [usage.md](usage.md).
+`enforcement_action` returns terminate only when the resolved action is `kill`. A component rule supplies `deny`, `kill`, or `log`. A built-in `sensitive_path` from a matcher other than the component list is `log`, including when `enforce` is on, on a run that omits `actions`. On that boot-file run the component list is the file's `rules`, not `sensitive_components`. An `actions` run keeps the policy lists and uses one action per class. The shipped file sets `sensitive_components` to `deny`, `sensitive_suffixes` and `sensitive_component_paths` to `kill`, and the other classes to `log`. It also denies the slash-free key filenames in `files`. `deny` is valid for `sensitive_components`, `sensitive_basenames`, and a `files` path with no `/`. The other classes are `kill` or `log`, and `enforce` does not override them. The daemon sends `SIGKILL` for `kill` and does not signal for `deny` or `log`. How a rule or an `actions` map is written, the fallback reasons, and the manual check are in [usage.md](usage.md).
 
 | Alert | Action |
 | --- | --- |
 | component rule `deny` on an open, exec, or unix connect | `EPERM` from the LSM hook. No `SIGKILL`. The alert is still `sensitive_path` |
+| slash-free `files` entry `deny`, such as `id_ed25519` | `EPERM` from the LSM hook. No `SIGKILL`. The alert is still `sensitive_path`. `rule=` is empty when the file is stricter than the class |
 | component rule `kill` | `SIGKILL`, including when `unexpected_exec` is also set |
 | component rule `log`, or a built-in `sensitive_path` | detection only |
-| `metadata_endpoint` | no |
-| `unexpected_exec` alone | no |
-| `unusual_connect` | no |
+| `metadata_endpoint` | no, unless `actions` sets that class to `kill` |
+| `unexpected_exec` alone | no, unless `actions` sets that class to `kill` |
+| `unusual_connect` | no, unless `actions` sets that class to `kill` |
 
 `deny` matches kernel dentry names for open and exec, at most 40 names, and the unix socket path for connect. `kill` and `log` match the syscall string. A symlink into `.ssh` fails the `deny` hook even when the syscall string does not contain `.ssh`. A bind mount whose dentry names are not the component can miss. An abstract unix socket does not match. Fork and exit never alert, so they are not enforced. Tree updates are logged before the action. The `denied` or `enforced` line is logged before the `detection` line. A failed `kill` leaves the event as a normal high-severity detection. The JSON line is not changed. The status row is `BLOCKED` after a `deny` or a successful signal. Another blocked event replaces that text and restarts the hold. A high-severity event that was not blocked does not replace it. The syscall-string gaps below apply to `kill` and `log`.
 
@@ -68,7 +69,7 @@ The input is the syscall string, split on `/`, with empty pieces dropped. Matchi
 
 Open and exec both use these five lists. A unix connect strips the `unix:` prefix and then uses the same lists. An empty path is not sensitive.
 
-A boot-file `files` entry is separate. It is not a component and it is not put in `DENY_COMP`. A path containing `/` matches the syscall string exactly, so `/home/a/work/app/.env` does not match `/home/a/work/app/.env.local` or `/home/a/other/.env`. A path with no `/` matches the final component, so `credentials` matches `/home/a/work/app/credentials` and does not match `mycredentials`. A path that contains `..` is compared as written. The action is `log` or `kill`. The stricter of that action and any component rule wins. A hit is still `sensitive_path`.
+A boot-file `files` entry is separate from the class lists. A path containing `/` matches the syscall string exactly, so `/home/a/work/app/.env` does not match `/home/a/work/app/.env.local` or `/home/a/other/.env`. That path accepts `log` or `kill`. A path with no `/` matches the final component, so `credentials` matches `/home/a/work/app/credentials` and does not match `mycredentials`. That path also accepts `deny`, and the name is inserted into `DENY_COMP`. The kernel hook matches the name on any dentry in the walk, including a directory of that name and a file opened inside that directory. Userspace still matches only the final component, so a nested open can return `EPERM` without a `files` hit on the denied line. A path that contains `..` is compared as written. The stricter of the file action and the class or component action wins. A stricter file clears `rule=` because the file path is not the class or component name. A hit is still `sensitive_path`. The shipped file denies `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `kubeconfig`, and `service-account.json`. `.netrc` is already a component, so the map stores it once. `credentials`, `credentials.json`, `secrets.json`, and `.envrc` stay `log` through `sensitive_basenames`. `/etc/shadow` stays `kill` through `sensitive_suffixes`.
 
 ### Built-in lists
 
@@ -116,7 +117,7 @@ The filter is a prefix and a suffix on the syscall string. A relative `libfoo.so
 
 ## How to extend detection
 
-Keep the rule in userspace. The steps are in [development.md](development.md): extend `Policy::builtin`, mirror `policies/default.json`, match it from `Policy::alerts`, add a unit test.
+Keep the rule in userspace. The steps are in [development.md](development.md): extend `Policy::builtin`, mirror `policies/default.json` and the boot file's `policy:` section, match it from `Policy::alerts`, add a unit test.
 
 Use the existing matchers (component, prefix, basename, suffix, component path) unless the new signal is actually a different shape, such as a new address or a new exec basename. A new JSON key needs `#[serde(default)]` so older files still load. Unknown keys stay rejected.
 
@@ -128,7 +129,7 @@ These are properties of the current matchers, not a backlog of features that alr
 
 **The path is not canonical.** A symlink, a path with `..`, or a file opened through a directory file descriptor whose path string does not contain `.ssh` will not match. A file whose contents are secret and whose name is ordinary will not match. The probe does not read the file.
 
-**Names collide with ordinary files.** A project file named `credentials` or `secrets.json` alerts. A directory literally named `.ssh` alerts even when it is not a user's SSH directory. `.env.local` alerts because of the `.env` prefix.
+**Names collide with ordinary files.** A project file named `credentials` or `secrets.json` alerts. The shipped file denies a dentry named `id_ed25519`, `kubeconfig`, or another key filename in `files`, including a directory of that name. A directory literally named `.ssh` is denied even when it is not a user's SSH directory. `.env.local` alerts because of the `.env` prefix.
 
 **`foo.so` is hidden.** A project file whose syscall path ends in `.so` or contains `.so.` is noise unless it also matches a sensitive rule. A secret stored under a library-like name and not on the sensitive lists is dropped in the default emit mode.
 

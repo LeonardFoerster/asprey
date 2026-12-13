@@ -6,12 +6,86 @@
 
 **Asprey** is a low-overhead Linux runtime monitor for AI coding agents. Built in Rust with [Aya](https://aya-rs.dev/) eBPF, it attaches to kernel tracepoints, tracks an agent and its full descendant process tree, records process executions, file opens, and outbound network connections, evaluates them against a userspace security policy, and emits structured JSON telemetry.
 
-A selector-flag run **observes and logs**. A start with no selector flag follows [`configs/example.yml`](configs/example.yml), or `/etc/asprey/config.yml` when that file is present. Both set nine component rules with `action: deny`. A tracked open, exec, or unix connect whose dentry or socket path contains one of those components returns `EPERM` from a BPF LSM hook. Other `sensitive_path` hits, such as `id_ed25519`, stay alerts. A rule whose action is `kill` sends `SIGKILL`. A selector-flag run cannot deny. Asprey does not rewrite syscall arguments.
+A selector-flag run **observes and logs**. A start with no selector flag follows [`configs/example.yml`](configs/example.yml), or `/etc/asprey/config.yml` when that file is present. Both set an `actions` map and can refuse a credential-like call inside the kernel, or stop the process afterward. Asprey does not rewrite syscall arguments. The sections below are the reference. This overview is the short form.
+
+## Overview
+
+Asprey follows a chosen agent and every descendant. It records what those processes execute, which files they open, and where they connect, then checks each event against a security policy. Interesting events leave as one JSON object per line (`"v": 2`).
+
+### What it follows
+
+`--pid`, `--name`, `--cgroup`, and `--auto` are combined. A match on any of them is enough. `--name` is an exact match on the trimmed process name or the executable basename. `--cgroup` is a case-sensitive substring of the cgroup path. `--auto` uses the built-in catalog: `claude`, `agy`, `codex`, `grok` (including an executable basename that starts with `grok-`), and `cursor` or `cursor-agent`. Names such as `agent`, `node`, and `python` do not match on their own.
+
+At startup Asprey scans `/proc` and walks up to 32 parents, so children that already exist are included. After attach, new children arrive from the fork tracepoint. Asprey's own pid is never a root. A later scan treats a changed non-zero start time as pid reuse. The JSON line carries a root-first ancestry string such as `10:claude/11:bash`.
+
+A start with no selector flag reads `/etc/asprey/config.yml`. A missing file uses the compiled example. Both enable `auto`, alerts-only JSON, and enforcement, and they write events to `/var/log/asprey/events.json`. Any selector flag ignores that file, so a one-off command does not inherit the service configuration. On a boot run, `auto` reads `/etc/asprey/agents.json` and seeds it from the compiled catalog when the file is missing. `--auto` on the command line uses the compiled catalog and does not write that file.
+
+### What the kernel records
+
+Seven global tracepoints run for every process: fork, exit, `execve`, `execveat`, `openat`, `openat2`, and `connect`. Each one looks up the current thread in the `TRACKED` map (at most 16,384 entries). A miss returns immediately and copies no user memory. A hit writes a fixed 256-byte event to a 256 KiB per-CPU ring buffer.
+
+The event carries time, pid, tid, parent, the agent's root pid, uid, a short command name, and a target. File and exec paths are copied up to 199 characters. A connect is formatted as `1.2.3.4:443`, `[2001::1]:80`, or `unix:/tmp/sock`. Exec is recorded on entry, so a failed exec is included. Fork and exit update the process tree and do not raise alerts.
+
+When the configuration names something to deny, Asprey also attaches three BPF LSM hooks: file open, program execution, and unix socket connect. Those hooks return `EPERM` for a matching name. A run with nothing to deny does not load them. The names live in the `DENY_COMP` map: deny-class components and basenames, deny component rules, and a slash-free `files` entry. A shared name is stored once. `kill` and `log` names are not inserted.
+
+### What counts as sensitive
+
+Policy stays in userspace. Matching is case-sensitive on the raw syscall string. Paths are not canonicalized.
+
+| Code | Severity | When |
+| --- | --- | --- |
+| `sensitive_path` | high | An open, an exec, or a unix connect touches a credential-like path |
+| `metadata_endpoint` | high | A connect host is `169.254.169.254`, `169.254.170.2`, or `fd00:ec2::254` |
+| `unexpected_exec` | medium | An exec basename is a network tool such as `nc`, `nmap`, `socat`, `ngrok`, or `tcpdump` |
+| `unusual_connect` | medium | An IPv4 or IPv6 connect uses port `4444`, `1337`, or `31337`, including localhost |
+
+A connect carries one alert at most: a sensitive unix path, else a metadata address, else an unusual port. An exec can carry both `sensitive_path` and `unexpected_exec`, and the line's severity is then high.
+
+The built-in lists use five shapes:
+
+- **Components**, matched whole: `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, `.secrets`. `.ssh` matches `/home/a/.ssh/config`.
+- **A prefix**: `.env`, which also matches `.env.local`. `.envrc` is a basename, not that prefix.
+- **Basenames**: key filenames such as `id_ed25519`, `.pgpass`, `.npmrc`, `kubeconfig`, and `service-account.json`, plus names such as `credentials` and `secrets.json`.
+- **Suffixes**: `/etc/shadow`, `/etc/gshadow`, `/etc/sudoers`, and `/etc/sudoers.d`.
+- **Component paths**: `.config/gh`, `.config/gcloud`, and `.local/share/keyrings`.
+
+`--policy`, or a `policy:` section in the boot file, replaces those lists. It does not merge. A boot file that omits `policy:` keeps the compiled lists. Ordinary opens of `/proc`, `/sys`, `/dev`, shared libraries, and locale data are noise and stay out of the default JSON stream. An alert is never dropped as noise. `--all-events` keeps the noise. `--alerts-only` writes only lines that have an alert, and it wins when both flags are set.
+
+### What a hit does
+
+The shipped file sets one action per class:
+
+- **Deny** for the nine credential components, and for the key filenames in `files` (`id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `kubeconfig`, `service-account.json`). The LSM hook returns `EPERM`. The process keeps running. Asprey logs `denied` and does not send a signal.
+- **Kill** for suffixes and component paths, such as `/etc/shadow` or `.config/gh`. After the event is read, Asprey sends `SIGKILL` to that thread group. The gate refuses pid 0, pid 1, and Asprey's own pid, and it checks a non-zero stored start time against `/proc` before the signal.
+- **Log** for the `.env` prefix, for basenames such as `credentials` and `secrets.json`, and for network-tool execs, metadata addresses, and unusual ports. The call finishes and the event is an alert.
+
+`kill` is delivered after the syscall has entered, so it stops the process from continuing and does not undo that call. `deny` fails the call itself and does not undo a file that is already open. A boot file may set per-component `rules` instead of `actions`. `deny` on that run is limited to components, basenames, and a slash-free `files` entry. A selector-flag run cannot deny. `--enforce` on a flag run arms `kill` only.
+
+### What you see
+
+Each emitted event is one JSON object on stdout or in `--log-file`. Fields include kind, pids, command, target, access (`read`, `write`, `exec`, `connect`, and so on), interest, severity, the alert list, and ancestors. The JSON line does not record a denial or a kill. That outcome is on stderr, as `denied` or `enforced`, ahead of the `detection` line.
+
+Stderr also carries process-tree updates and periodic counters (`events_received`, `alerts_high`, `events_enforced`, `dropped`, and others). `RUST_LOG` filters stderr. It does not filter the JSON stream.
+
+On a terminal at least 16 rows by 56 columns, stderr draws a dashboard: a session summary, one card per live agent (name, child count, latest meaningful action), a focused-agent line, and a recent-incidents strip. A deny, a kill, or an alert holds the card's action line, then the card falls back to the last command. Ordinary opens stay off the card. When stdin is also a terminal, `↑`/`↓` or `j`/`k` pin focus, `Esc` returns to auto-focus, `p` pauses redraw, and `q` quits. With `--status`, the header chip shows `IDLE`, `WATCHING`, `ALERT`, or `BLOCKED`. `BLOCKED` follows a deny or a successful kill and outranks `ALERT`. A smaller terminal prints scrolling panels. `Ctrl-C` ends the frame, prints the counters, logs `detaching`, and drops the probes. `SIGTERM` does not run that shutdown log. The kernel still detaches the probes when the process exits.
+
+### What it leaves out
+
+Asprey needs Linux with kernel BTF, readable tracefs, and `CAP_BPF`, `CAP_PERFMON`, and `CAP_SYS_ADMIN`. Before load it checks the running kernel's tracepoint layout against the compiled x86_64 offsets and refuses to attach on a mismatch.
+
+It does not see `read`, `write`, `mmap`, `unlink`, `bind`, or `accept`. It does not recover DNS names, and it does not inspect file contents. A symlink, a `..` path, or a directory-file-descriptor path whose string omits the sensitive component can miss a kill or log match. The deny hook walks kernel directory-entry names, so a symlink into `.ssh` can still be refused when the syscall string never contains `.ssh`. Paths longer than 199 bytes, and unix paths longer than 62 bytes, are truncated. Pids are the daemon's own pid namespace. Two copies of Asprey can attach at once.
 
 ---
 
 ## Table of Contents
 
+- [Overview](#overview)
+  - [What it follows](#what-it-follows)
+  - [What the kernel records](#what-the-kernel-records)
+  - [What counts as sensitive](#what-counts-as-sensitive)
+  - [What a hit does](#what-a-hit-does)
+  - [What you see](#what-you-see)
+  - [What it leaves out](#what-it-leaves-out)
 - [Capabilities & Current State](#capabilities--current-state)
 - [Architecture](#architecture)
   - [Event Flow](#event-flow)
@@ -42,16 +116,16 @@ A selector-flag run **observes and logs**. A start with no selector flag follows
 
 ## Capabilities & Current State
 
-Version `0.1.0` (prototype):
+Version `0.2.0` (prototype):
 
-- **Flexible agent selection:** Target an agent by thread-group ID (`--pid`), `comm` or executable basename (`--name`), cgroup substring (`--cgroup`), or `--auto` (the built-in catalog: `claude-code`, `agy`, `codex`, and `grok`). Follows both pre-existing descendants (up to 32 parent-walk steps) and children spawned after attach.
+- **Flexible agent selection:** Target an agent by thread-group ID (`--pid`), `comm` or executable basename (`--name`), cgroup substring (`--cgroup`), or `--auto` (the built-in catalog: `claude-code`, `agy`, `codex`, `grok`, and `cursor`). Follows both pre-existing descendants (up to 32 parent-walk steps) and children spawned after attach.
 - **Minimal kernel footprint:** Attaches seven global tracepoints (`sched_process_fork`, `sched_process_exit`, `sys_enter_execve`, `sys_enter_execveat`, `sys_enter_openat`, `sys_enter_openat2`, `sys_enter_connect`). Untracked tasks hit a single `TRACKED` map lookup and return immediately without copying user memory.
 - **Startup tracefs validation:** Reads `events/sched/sched_process_fork/format` and `events/syscalls/sys_enter_openat/format` before loading eBPF programs, refusing to attach if the running kernel's tracepoint layout disagrees with the compiled `x86_64` offsets.
 - **Userspace policy & lineage:** Evaluates credential-like paths, cloud metadata IP addresses, unusual network-tool execs, and unusual destination ports in userspace, while maintaining an in-memory process tree to report root-first `ancestors` chains.
-- **Structured outputs:** Emits one JSON object per line (`v: 2`) to `stdout` or `--log-file`, operational logs and periodic counters to `stderr`, and an optional live single-row status indicator (`--status`) on `/dev/tty`. A terminal stderr at least 16 rows and 56 columns draws that activity in one frame instead of scrolling records.
-- **Component rules:** A boot-file run matches one path component to `deny`, `kill`, or `log`. The shipped file denies `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, and `.secrets` inside the syscall.
-- **Optional enforcement (`--enforce`):** Logs `enforce=on`. A rule whose action is `kill` terminates the thread group with `SIGKILL`, guarded by fail-safe PID and start-time checks. A built-in `sensitive_path` stays an alert. `deny` does not signal.
-- **Boot configuration:** Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. A missing file follows the compiled [`configs/example.yml`](configs/example.yml). [`configs/config.yml`](configs/config.yml) is the same run, copied into place for [`packaging/asprey.service`](packaging/asprey.service). An older file with no `rules` key matches no component.
+- **Structured outputs:** Emits one JSON object per line (`v: 2`) to `stdout` or `--log-file`, operational logs and periodic counters to `stderr`, and an optional live single-row status indicator (`--status`) on `/dev/tty`. A terminal stderr at least 16 rows and 56 columns draws one card per tracked agent. The frame fills the terminal and is drawn again when the window size changes.
+- **Class actions:** The shipped file sets `actions`. The nine credential components are `deny` inside the syscall. The `files` list denies `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `kubeconfig`, and `service-account.json`. `credentials`, `secrets.json`, and `.envrc` stay `log` through the basename class. Suffixes and component paths are `kill`. The `.env` prefix and the medium classes are `log`. A file may use per-component `rules` instead.
+- **Optional enforcement (`--enforce`):** Logs `enforce=on`. A `kill` class, rule, or file entry terminates the thread group with `SIGKILL`, guarded by fail-safe PID and start-time checks. On the shipped file that is a suffix or a component path. A `log` class stays an alert. `deny` does not signal.
+- **Boot configuration:** Running `asprey` with no selector flags reads `/etc/asprey/config.yml`. A missing file follows the compiled [`configs/example.yml`](configs/example.yml). [`configs/config.yml`](configs/config.yml) is the same run, copied into place for [`packaging/asprey.service`](packaging/asprey.service). Both include a `policy:` section equal to the compiled detection lists, and an `actions` map instead of `rules`. An older file that still lists `rules` and omits `actions` keeps those component rules. An older file with neither matches no component. An older file with no `policy:` key keeps the compiled lists.
 
 ---
 
@@ -96,7 +170,7 @@ Asprey splits responsibility cleanly between kernel space and userspace: **the k
 ### Kernel Probes & Shared Records
 
 - **`TRACKED` map:** Hash map keyed by thread ID (`tid`), storing `{ root_tgid, ppid, starttime }` (`TrackedProc`, 16 bytes), up to `MAX_TRACKED = 16,384` entries.
-- **`DENY_COMP` map:** Hash map of component names whose action is `deny`. The key is 32 bytes, NUL-terminated, so the name is at most 31 bytes. The value is `1`. At most 64 entries. `kill` and `log` components are not inserted. A flag-only run leaves the map empty.
+- **`DENY_COMP` map:** Hash map of names whose action is `deny`: component rules, deny-class components and basenames, and slash-free `files` entries. The key is 32 bytes, NUL-terminated, so the name is at most 31 bytes. The value is `1`. At most 64 entries. A shared name is stored once. `kill` and `log` names are not inserted. A flag-only run leaves the map empty.
 - **Miss/hit behavior:** Syscall probes (`exec*`, `open*`, `connect`) and `on_fork` check `tid` first and fall back to `tgid` if the task is not the thread-group leader. `on_exit` checks **only** `tid` and removes that key.
 - **`Event` record:** Fixed `256`-byte `#[repr(C)]` struct (`align 8`) written to a `256 KiB` per-CPU ring buffer (`EVENTS`), carrying `ts_ns`, `pid`, `tid`, `ppid`, `root_pid`, `uid`, `kind`, `flags`, `aux`, `comm[16]`, and `target[200]`.
 - **Target capture limits:** File/exec paths are copied up to 200 bytes (199 + NUL); `sockaddr` copies 16 bytes (`AF_INET`), 28 bytes (`AF_INET6`), or 64 bytes (`AF_UNIX`, 62 bytes of path).
@@ -150,28 +224,110 @@ auto: true
 alerts_only: true
 enforce: true
 log_file: /var/log/asprey/events.json
-rules:
-  - path: .ssh
+actions:
+  sensitive_components: deny
+  sensitive_component_prefixes: log
+  sensitive_basenames: log
+  sensitive_suffixes: kill
+  sensitive_component_paths: kill
+  unexpected_exec: log
+  metadata_endpoint: log
+  unusual_connect: log
+# Deny on this list is a name with no '/'. That name goes into DENY_COMP.
+# credentials, secrets.json, and .envrc stay alerts through the basename
+# class. .netrc is already a denied component and is stored once.
+files:
+  - path: "id_rsa"
     action: deny
-  - path: .aws
+  - path: "id_dsa"
     action: deny
-  - path: .gnupg
+  - path: "id_ecdsa"
     action: deny
-  - path: .netrc
+  - path: "id_ed25519"
     action: deny
-  - path: .kube
+  - path: ".netrc"
     action: deny
-  - path: .docker
+  - path: ".pgpass"
     action: deny
-  - path: .azure
+  - path: ".npmrc"
     action: deny
-  - path: .password-store
+  - path: ".pypirc"
     action: deny
-  - path: .secrets
+  - path: ".git-credentials"
     action: deny
+  - path: ".htpasswd"
+    action: deny
+  - path: "kubeconfig"
+    action: deny
+  - path: "service-account.json"
+    action: deny
+policy:
+  sensitive_components:
+    - ".ssh"
+    - ".aws"
+    - ".gnupg"
+    - ".netrc"
+    - ".kube"
+    - ".docker"
+    - ".azure"
+    - ".password-store"
+    - ".secrets"
+  sensitive_component_prefixes:
+    - ".env"
+  sensitive_basenames:
+    - "id_rsa"
+    - "id_dsa"
+    - "id_ecdsa"
+    - "id_ed25519"
+    - "credentials"
+    - "credentials.json"
+    - "credentials.yml"
+    - "credentials.yaml"
+    - "secrets.json"
+    - "secrets.yaml"
+    - "secrets.yml"
+    - ".netrc"
+    - ".pgpass"
+    - ".npmrc"
+    - ".pypirc"
+    - ".git-credentials"
+    - ".htpasswd"
+    - ".envrc"
+    - "kubeconfig"
+    - "service-account.json"
+  sensitive_suffixes:
+    - "/etc/shadow"
+    - "/etc/gshadow"
+    - "/etc/sudoers"
+    - "/etc/sudoers.d"
+  sensitive_component_paths:
+    - ".config/gh"
+    - ".config/gcloud"
+    - ".local/share/keyrings"
+  alert_exec_basenames:
+    - "nc"
+    - "ncat"
+    - "netcat"
+    - "socat"
+    - "nmap"
+    - "tcpdump"
+    - "mitmproxy"
+    - "ngrok"
+    - "chisel"
+    - "proxychains"
+    - "proxychains4"
+    - "masscan"
+  metadata_addrs:
+    - "169.254.169.254"
+    - "169.254.170.2"
+    - "fd00:ec2::254"
+  unusual_ports:
+    - 4444
+    - 1337
+    - 31337
 ```
 
-`path` is one whole component. Those nine names are denied inside the syscall. A built-in credential path that is not one of those components, such as `id_ed25519` or `/etc/shadow`, stays an alert. A machine file that omits `rules` matches no component. Do not install this file until the deny hooks attach on that kernel.
+`sensitive_components` is `deny`. Those nine names are denied inside the syscall. The `files` list denies the key filenames `id_rsa`, `id_ed25519`, `kubeconfig`, and the rest of that list, also inside the syscall. `credentials`, `secrets.json`, and the `.env` prefix stay alerts. A suffix such as `/etc/shadow` and a component path such as `.config/gh` are `kill`. The three medium classes stay alerts. `policy:` holds the lists. The section replaces the compiled lists and does not merge. An `actions` run keeps `sensitive_components`, so a name added there is denied. A machine file that still lists `rules` and omits `actions` keeps those component rules. A machine file that omits `policy:` keeps the compiled lists. Do not install this file until the deny hooks attach on that kernel.
 
 Install the binary, config, and [`packaging/asprey.service`](packaging/asprey.service):
 
@@ -200,6 +356,7 @@ Passing any selector flag (`--pid`, `--name`, `--cgroup`, or `--auto`) skips `/e
 | `agy` | `comm` or executable basename equals `agy` |
 | `codex` | `comm` or executable basename equals `codex` |
 | `grok` | `comm` or executable basename equals `grok`, or executable basename starts with `grok-` |
+| `cursor` | `comm` or executable basename equals `cursor` or `cursor-agent` |
 
 At startup with `--auto`, Asprey also scans `PATH` and `$HOME/.local/bin` and logs `agent installed id=… path=…` on `stderr` for discovered binaries (this logs installation presence only and does not track non-running binaries until a process appears).
 
@@ -250,7 +407,7 @@ Path matching operates case-sensitively on the raw syscall string (split on `/`)
 
 ### Custom Policy Files (`--policy`)
 
-Passing `--policy <FILE>` **replaces** all built-in lists (it does not merge). Missing JSON keys default to empty lists, and unknown keys are rejected. An empty `{}` policy loads and matches nothing. The same keys can also be placed under a `policy:` section in `/etc/asprey/config.yml`.
+Passing `--policy <FILE>` **replaces** all built-in lists (it does not merge). Missing JSON keys default to empty lists, and unknown keys are rejected. An empty `{}` policy loads and matches nothing. The same keys sit under `policy:` in the shipped boot file. A `policy:` section in `/etc/asprey/config.yml` replaces the compiled lists the same way. A file that omits the key keeps them.
 
 ### Noise Filtering
 
@@ -260,10 +417,10 @@ In the default emit mode, `open` events are classified as `noise` and suppressed
 
 ## Enforcement (`--enforce`)
 
-Enforcement is **off** on flag-based runs unless `--enforce` is passed. The example and the shipped boot file set `enforce: true` and deny the nine credential components.
+Enforcement is **off** on flag-based runs unless `--enforce` is passed. The example and the shipped boot file set `enforce: true`. They deny the nine credential components and the key filenames in `files`, kill on a suffix or a component path, and log the other classes. `credentials` and `secrets.json` stay alerts.
 
 - **`deny`:** The LSM hook returns `EPERM`. The process stays up. Stderr logs `denied action=deny errno=EPERM`, then the `detection` line. `events_enforced` does not increase. The status row is `BLOCKED`.
-- **`kill`:** `SIGKILL` the thread group after the ring record. Only a rule whose action is `kill` does this. A built-in `sensitive_path` stays an alert. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations.
+- **`kill`:** `SIGKILL` the thread group after the ring record. On the shipped file this is `sensitive_suffixes` and `sensitive_component_paths`. A `rules` or `files` entry whose action is `kill` does this too. A class set to `log` stays an alert, including when `enforce` is on.
 - **`log`:** The call finishes. Stderr gets the `detection` line. High severity is `ALERT`.
 - **How it works:** After `interpret` classifies the event in userspace, `terminate_group` calls `kill(pid, SIGKILL)` on the event's thread-group ID (`pid`).
 - **Fail-safe gating (`enforce_gate`):** Before signaling, Asprey refuses to kill PID `0`, PID `1`, or its own PID, and verifies that a non-zero `TRACKED` `starttime` still matches `/proc/<pid>/stat` to guard against PID reuse. If gated or if `kill` fails, Asprey logs `enforced fallback=alert-only reason=…` on `stderr` and leaves the event as an `ALERT`.
@@ -287,16 +444,17 @@ Key fields include `ts_ns` (monotonic `bpf_ktime_get_ns`), `kind`/`action` (`for
 
 When stderr is not a terminal, operational logs go to `stderr` via `env_logger` (default `info`; override with `RUST_LOG=warn` or `RUST_LOG=debug`). `scripts/smoke.sh` uses that path and matches the word `attached`.
 
-A terminal at least 16 rows and 56 columns draws the frame instead. Policy, rule, tracking, and counter lines stay off the frame. Redirect stderr to keep them. A smaller terminal prints `❯ asprey  ·  agent watch` and scrolling panels. After the frame restores the primary screen it prints `finished`, then the counter line and `detaching`.
+A terminal at least 16 rows and 56 columns draws the frame instead. The frame fills that terminal, and a resize draws it again. Each card is one live agent: its name, how many children are alive, and one action line. A deny, a kill, or an alert holds that line, then it falls back to the last command. Ordinary opens stay off the card. Policy, rule, tracking, and counter lines stay off the frame. Redirect stderr to keep them. A smaller terminal prints `❯ asprey  ·  agent watch` and scrolling panels. After the frame restores the primary screen it prints `finished`, then the counter line and `detaching`.
 
 ```
   asprey                          ▌ WATCHING
   ▰▰▰▰▰▱▱▱▱▱
   ────────────────────────────────────────────
-  ╭─ activity ─────────────────────────────╮
-  │ ❯ ✘  agy     deny    …/test/ssh.txt   │
-  │   ⚠  agy     alert   high             │
-  │   ❯  —       watch   attached         │
+  ╭─ agents ───────────────────────────────╮
+  │ ❯ agy                         4 alive  │
+  │     ✘ deny    …/test/ssh.txt           │
+  │   claude                      2 alive  │
+  │     ❯ exec    /usr/bin/git             │
   ╰────────────────────────────────────────╯
   ❯ watch    ✔ clear    ✘ deny    ⚠ warn
 ```
