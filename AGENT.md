@@ -298,7 +298,7 @@ Do not claim the daemon attaches, that smoke passed, or that a kill landed unles
 - Comments explain a constraint (layout, ordering, why a fallback exists), not the next line.
 - Alert codes are `pub const` strings. Do not sprinkle the same literal through the daemon.
 - Workspace edition is 2024. Resolver is 2.
-- There is no `LICENSE` file in the tree. Do not invent one unless that is the task.
+- The Apache-2.0 text is `LICENSE-APACHE`. Do not add another license file unless that is the task.
 - Fixtures use paths like `/home/a/.ssh/config`. Do not paste real home-directory paths, live hostnames, or tokens into docs, tests, or logs.
 
 ## Ask before changing

@@ -507,4 +507,4 @@ When `--status` is set (requires a controlling terminal at `/dev/tty`), Asprey r
 
 ## License
 
-This project is a prototype. The Rust workspace is licensed under `MIT OR Apache-2.0` (no `LICENSE` file is currently present in the tree). The embedded eBPF object carries a `Dual MIT/GPL` license section as required by the Linux kernel.
+This project is a prototype. The Rust workspace is licensed under `MIT OR Apache-2.0`. The Apache-2.0 text is [LICENSE-APACHE](LICENSE-APACHE). The embedded eBPF object carries a `Dual MIT/GPL` license section as required by the Linux kernel.

@@ -153,4 +153,4 @@ These are not open work. A session does not start one of them from this list.
 - A kernel deny or a signal from a probe.
 - Renaming the `asprey` crates or binary.
 - Splitting `main.rs`, `proctree.rs`, or `status.rs` for length alone.
-- CI, a `LICENSE` file, or enabling `ctrlc`'s `termination` feature.
+- CI, or enabling `ctrlc`'s `termination` feature.

@@ -10,7 +10,7 @@ The product, the clap name, the binary, and the crates are named `asprey`. Leave
 - Rust nightly. [`rust-toolchain.toml`](../rust-toolchain.toml) selects channel `nightly`, profile `minimal`, and components `rustfmt`, `clippy`, and `rust-src`. The date is not pinned. aya-build 0.2.1 sets `rust-version` to 1.98.0, which is why the toolchain is nightly rather than stable.
 - `bpf-linker` on `PATH`. `asprey-ebpf/build.rs` panics if it is missing.
 
-Workspace edition is 2024. Resolver is 2. Package version is `0.2.0`. License is `MIT OR Apache-2.0`. There is no `LICENSE` file and no CI configuration.
+Workspace edition is 2024. Resolver is 2. Package version is `0.2.0`. License is `MIT OR Apache-2.0`. The Apache-2.0 text is [`LICENSE-APACHE`](../LICENSE-APACHE). There is no CI configuration.
 
 Release profile sets `panic = "abort"`. The `asprey-ebpf` release package keeps debug info (`debug = 2`), one codegen unit, and does not strip. The loader needs that debug info to read the object's BTF. aya-build always compiles that package with `--release`.
 
