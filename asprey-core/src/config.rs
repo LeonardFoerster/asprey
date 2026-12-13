@@ -10,12 +10,13 @@
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use serde::de::{self, Deserializer};
 
 use asprey_common::{DENY_KEY_LEN, MAX_DENY_COMPONENTS};
 
 use crate::observe::EmitMode;
 use crate::policy::Policy;
-use crate::rules::{ComponentRule, FileRule, MAX_FILE_RULES, RuleAction};
+use crate::rules::{ComponentRule, DetectionActions, FileRule, MAX_FILE_RULES, RuleAction};
 
 /// Path the daemon reads when the command line has no selector flag.
 pub const BOOT_CONFIG_PATH: &str = "/etc/asprey/config.yml";
@@ -69,9 +70,80 @@ pub struct FileConfig {
     #[serde(default)]
     pub rules: Vec<ComponentRule>,
     /// Userspace path or basename. Omitted or empty matches nothing.
-    /// `deny` is rejected: only `rules` fill the kernel map.
+    /// `deny` is valid when `path` has no `/` and fits a `DENY_COMP` key.
+    /// A path that contains `/` stays `log` or `kill`.
     #[serde(default)]
     pub files: Vec<FileRule>,
+    /// One action per detection class. Absent keeps `rules`. Mutually
+    /// exclusive with a non-empty `rules` list. `files` still applies.
+    #[serde(default, deserialize_with = "deserialize_actions")]
+    pub actions: Option<DetectionActions>,
+}
+
+/// YAML shape for `actions`. Missing keys are reported by [`finish_actions`].
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionsDraft {
+    #[serde(default)]
+    sensitive_components: Option<RuleAction>,
+    #[serde(default)]
+    sensitive_component_prefixes: Option<RuleAction>,
+    #[serde(default)]
+    sensitive_basenames: Option<RuleAction>,
+    #[serde(default)]
+    sensitive_suffixes: Option<RuleAction>,
+    #[serde(default)]
+    sensitive_component_paths: Option<RuleAction>,
+    #[serde(default)]
+    unexpected_exec: Option<RuleAction>,
+    #[serde(default)]
+    metadata_endpoint: Option<RuleAction>,
+    #[serde(default)]
+    unusual_connect: Option<RuleAction>,
+}
+
+fn deserialize_actions<'de, D>(deserializer: D) -> Result<Option<DetectionActions>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let draft = Option::<ActionsDraft>::deserialize(deserializer)?;
+    match draft {
+        None => Ok(None),
+        Some(draft) => finish_actions(draft).map(Some).map_err(de::Error::custom),
+    }
+}
+
+fn finish_actions(draft: ActionsDraft) -> Result<DetectionActions, String> {
+    Ok(DetectionActions {
+        sensitive_components: required_action("sensitive_components", draft.sensitive_components)?,
+        sensitive_component_prefixes: action_not_deny(
+            "sensitive_component_prefixes",
+            draft.sensitive_component_prefixes,
+        )?,
+        sensitive_basenames: required_action("sensitive_basenames", draft.sensitive_basenames)?,
+        sensitive_suffixes: action_not_deny("sensitive_suffixes", draft.sensitive_suffixes)?,
+        sensitive_component_paths: action_not_deny(
+            "sensitive_component_paths",
+            draft.sensitive_component_paths,
+        )?,
+        unexpected_exec: action_not_deny("unexpected_exec", draft.unexpected_exec)?,
+        metadata_endpoint: action_not_deny("metadata_endpoint", draft.metadata_endpoint)?,
+        unusual_connect: action_not_deny("unusual_connect", draft.unusual_connect)?,
+    })
+}
+
+fn required_action(name: &str, value: Option<RuleAction>) -> Result<RuleAction, String> {
+    value.ok_or_else(|| format!("actions.{name} is required"))
+}
+
+fn action_not_deny(name: &str, value: Option<RuleAction>) -> Result<RuleAction, String> {
+    let action = required_action(name, value)?;
+    if action == RuleAction::Deny {
+        return Err(format!(
+            "actions.{name} cannot be deny; deny applies to sensitive_components and sensitive_basenames only"
+        ));
+    }
+    Ok(action)
 }
 
 /// Flags that were actually passed. Absent bools are false. Absent timers
@@ -120,6 +192,9 @@ pub struct ResolvedRun {
     pub rules: Vec<ComponentRule>,
     /// Boot-file file list, or empty when a selector flag ignored the file.
     pub files: Vec<FileRule>,
+    /// Class map from the boot file, or `None` when the file was ignored
+    /// or the key was omitted.
+    pub actions: Option<DetectionActions>,
     pub discover_ms: u64,
     pub stats_ms: u64,
     pub status_ms: u64,
@@ -139,6 +214,9 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
     let config = serde_saphyr::from_str::<FileConfig>(text).map_err(|err| err.to_string())?;
     validate_rules(&config.rules)?;
     validate_files(&config.files)?;
+    if config.actions.is_some() && !config.rules.is_empty() {
+        return Err("actions and rules cannot both be set".to_string());
+    }
     Ok(config)
 }
 
@@ -187,6 +265,7 @@ fn flags_only(flags: FlagSet) -> ResolvedRun {
         policy: policy_source(None, flags.policy_path),
         rules: Vec::new(),
         files: Vec::new(),
+        actions: None,
         discover_ms: flags.discover_ms.unwrap_or(DEFAULT_DISCOVER_MS),
         stats_ms: flags.stats_ms.unwrap_or(DEFAULT_STATS_MS),
         status_ms: flags.status_ms.unwrap_or(DEFAULT_STATUS_MS),
@@ -225,6 +304,7 @@ fn from_file(file: FileConfig, flags: FlagSet) -> ResolvedRun {
         policy: policy_source(file.policy, flags.policy_path),
         rules: file.rules,
         files: file.files,
+        actions: file.actions,
         discover_ms: flags
             .discover_ms
             .or(file.discover_ms)
@@ -288,10 +368,19 @@ fn validate_files(files: &[FileRule]) -> Result<(), String> {
             return Err(format!("file path \"{}\" is not a file", file.path));
         }
         if file.action == RuleAction::Deny {
-            return Err(format!(
-                "file path \"{}\" cannot deny; deny is a component rule",
-                file.path
-            ));
+            if file.path.contains('/') {
+                return Err(format!(
+                    "file path \"{}\" cannot deny; a path with '/' is not a component key",
+                    file.path
+                ));
+            }
+            if file.path.len() > DENY_KEY_LEN - 1 {
+                return Err(format!(
+                    "file path \"{}\" is longer than {} bytes",
+                    file.path,
+                    DENY_KEY_LEN - 1
+                ));
+            }
         }
         if files[..index]
             .iter()
@@ -357,11 +446,12 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use asprey_common::KIND_OPEN;
+    use asprey_common::{KIND_CONNECT, KIND_EXEC, KIND_OPEN};
 
     use super::*;
+    use crate::enforce::{EnforceAction, enforcement_action};
     use crate::policy::ALERT_SENSITIVE_PATH;
-    use crate::rules::{RuleAction, resolve_action};
+    use crate::rules::{RuleAction, deny_names, resolve_action, resolve_event};
 
     fn shipped_text() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../configs/config.yml");
@@ -386,7 +476,7 @@ mod tests {
             config.log_file.as_deref(),
             Some(Path::new("/var/log/asprey/events.json"))
         );
-        assert!(config.policy.is_none());
+        assert_eq!(config.policy.as_ref(), Some(&Policy::builtin()));
         assert!(!config.status);
         let paths = [
             ".ssh",
@@ -399,18 +489,174 @@ mod tests {
             ".password-store",
             ".secrets",
         ];
-        assert!(config.files.is_empty());
-        assert_eq!(config.rules.len(), paths.len());
-        for (rule, path) in config.rules.iter().zip(paths) {
-            assert_eq!(rule.path, path);
-            assert_eq!(rule.action, RuleAction::Deny);
+        let key_files = [
+            "id_rsa",
+            "id_dsa",
+            "id_ecdsa",
+            "id_ed25519",
+            ".netrc",
+            ".pgpass",
+            ".npmrc",
+            ".pypirc",
+            ".git-credentials",
+            ".htpasswd",
+            "kubeconfig",
+            "service-account.json",
+        ];
+        assert_eq!(config.files.len(), key_files.len());
+        for (file, path) in config.files.iter().zip(key_files.iter().copied()) {
+            assert_eq!(file.path, path);
+            assert_eq!(file.action, RuleAction::Deny);
         }
+        assert!(config.rules.is_empty());
+        let actions = config.actions.expect("actions");
+        assert_eq!(actions.sensitive_components, RuleAction::Deny);
+        assert_eq!(actions.sensitive_component_prefixes, RuleAction::Log);
+        assert_eq!(actions.sensitive_basenames, RuleAction::Log);
+        assert_eq!(actions.sensitive_suffixes, RuleAction::Kill);
+        assert_eq!(actions.sensitive_component_paths, RuleAction::Kill);
+        assert_eq!(actions.unexpected_exec, RuleAction::Log);
+        assert_eq!(actions.metadata_endpoint, RuleAction::Log);
+        assert_eq!(actions.unusual_connect, RuleAction::Log);
+        let names = deny_names(
+            config.policy.as_ref().unwrap(),
+            config.actions.as_ref(),
+            &config.rules,
+            &config.files,
+        )
+        .unwrap();
+        let mut expected: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+        for path in key_files {
+            if !expected.iter().any(|name| name == path) {
+                expected.push((*path).to_string());
+            }
+        }
+        assert_eq!(names, expected);
+        assert!(!names.iter().any(|name| name == "credentials"));
+        assert!(!names.iter().any(|name| name.contains('/')));
         let run = resolve(Some(config.clone()), FlagSet::default()).unwrap();
         assert!(run.auto);
         assert!(run.enforce);
         assert_eq!(run.emit, EmitMode::AlertsOnly);
-        assert!(matches!(run.policy, PolicySource::Builtin));
-        assert_eq!(run.rules, config.rules);
+        assert_eq!(run.policy, PolicySource::Inline(Policy::builtin()));
+        assert!(run.rules.is_empty());
+        assert_eq!(run.actions, config.actions);
+    }
+
+    #[test]
+    fn shipped_actions_decide_each_class() {
+        let cases = [
+            (
+                KIND_OPEN,
+                "/home/a/.ssh/config",
+                Some(RuleAction::Deny),
+                "sensitive_components",
+            ),
+            (
+                KIND_OPEN,
+                "/home/a/.ssh/id_ed25519",
+                Some(RuleAction::Deny),
+                "sensitive_components",
+            ),
+            (KIND_OPEN, "/tmp/id_ed25519", Some(RuleAction::Deny), ""),
+            (KIND_OPEN, "/tmp/kubeconfig", Some(RuleAction::Deny), ""),
+            (
+                KIND_OPEN,
+                "/tmp/credentials",
+                Some(RuleAction::Log),
+                "sensitive_basenames",
+            ),
+            (
+                KIND_OPEN,
+                "/tmp/secrets.json",
+                Some(RuleAction::Log),
+                "sensitive_basenames",
+            ),
+            (
+                KIND_OPEN,
+                "/home/a/app/.env.local",
+                Some(RuleAction::Log),
+                "sensitive_component_prefixes",
+            ),
+            (
+                KIND_OPEN,
+                "/etc/shadow",
+                Some(RuleAction::Kill),
+                "sensitive_suffixes",
+            ),
+            (
+                KIND_OPEN,
+                "/etc/sudoers.d/90-cloud",
+                Some(RuleAction::Kill),
+                "sensitive_suffixes",
+            ),
+            (
+                KIND_OPEN,
+                "/home/a/.config/gh/hosts.yml",
+                Some(RuleAction::Kill),
+                "sensitive_component_paths",
+            ),
+            (
+                KIND_EXEC,
+                "/usr/bin/nmap",
+                Some(RuleAction::Log),
+                "unexpected_exec",
+            ),
+            (
+                KIND_CONNECT,
+                "169.254.169.254:80",
+                Some(RuleAction::Log),
+                "metadata_endpoint",
+            ),
+            (
+                KIND_CONNECT,
+                "127.0.0.1:4444",
+                Some(RuleAction::Log),
+                "unusual_connect",
+            ),
+            (KIND_CONNECT, "127.0.0.1:9", None, ""),
+        ];
+        for (kind, target, action, class) in cases {
+            let decision = shipped_decision(kind, target);
+            assert_eq!(decision.action, action, "{target}");
+            assert_eq!(decision.rule, class, "{target}");
+            assert_eq!(
+                enforcement_action(decision.action),
+                action
+                    .filter(|action| *action == RuleAction::Kill)
+                    .map(|_| EnforceAction::Terminate),
+                "{target}"
+            );
+        }
+    }
+
+    fn shipped_decision(kind: u32, target: &str) -> crate::rules::RuleDecision {
+        let config = parse_config(&shipped_text()).unwrap();
+        let policy = config.policy.clone().unwrap();
+        let hit = policy.detection_hit(kind, target);
+        resolve_event(
+            kind,
+            target,
+            hit,
+            config.actions.as_ref(),
+            &config.rules,
+            &config.files,
+        )
+    }
+
+    #[test]
+    fn shipped_policy_matches_builtin() {
+        let example = parse_config(EXAMPLE_CONFIG).unwrap();
+        let shipped = parse_config(&shipped_text()).unwrap();
+        assert_eq!(example.policy.as_ref(), Some(&Policy::builtin()));
+        assert_eq!(shipped.policy.as_ref(), Some(&Policy::builtin()));
+        assert_eq!(example, shipped);
+        let omitted = resolve(
+            Some(parse_config("auto: true\n").unwrap()),
+            FlagSet::default(),
+        )
+        .unwrap();
+        assert_eq!(omitted.policy, PolicySource::Builtin);
     }
 
     #[test]
@@ -525,7 +771,29 @@ rules:
             "auto: true\nfiles:\n  - path: /home/a/.ssh/id_ed25519\n    action: deny\n",
         )
         .unwrap_err();
-        assert!(err.contains("deny is a component rule"), "{err}");
+        assert!(err.contains("cannot deny"), "{err}");
+        assert!(err.contains('/'), "{err}");
+
+        let bare =
+            parse_config("auto: true\nfiles:\n  - path: id_ed25519\n    action: deny\n").unwrap();
+        assert_eq!(bare.files[0].action, RuleAction::Deny);
+        let ok = "a".repeat(31);
+        let parsed = parse_config(&format!(
+            "auto: true\nfiles:\n  - path: {ok}\n    action: deny\n"
+        ))
+        .unwrap();
+        assert_eq!(parsed.files[0].path, ok);
+        let long = "b".repeat(32);
+        let err = parse_config(&format!(
+            "auto: true\nfiles:\n  - path: {long}\n    action: deny\n"
+        ))
+        .unwrap_err();
+        assert!(err.contains(&long), "{err}");
+        let logged = parse_config(&format!(
+            "auto: true\nfiles:\n  - path: {long}\n    action: log\n"
+        ))
+        .unwrap();
+        assert_eq!(logged.files[0].action, RuleAction::Log);
 
         let err = parse_config(
             "auto: true\nfiles:\n  - path: /home/a/x\n    action: log\n  - path: /home/a/x\n    action: kill\n",
@@ -614,7 +882,7 @@ rules:
             run.log_file.as_deref(),
             Some(Path::new("/var/log/asprey/events.json"))
         );
-        assert!(matches!(run.policy, PolicySource::Builtin));
+        assert_eq!(run.policy, PolicySource::Inline(Policy::builtin()));
     }
 
     #[test]
@@ -635,6 +903,7 @@ rules:
         assert!(!run.enforce);
         assert!(!run.auto);
         assert!(run.rules.is_empty());
+        assert!(run.actions.is_none());
         assert_eq!(run.pids, vec![10]);
         assert_eq!(run.emit, EmitMode::Default);
         assert!(run.log_file.is_none());
@@ -716,6 +985,102 @@ rules:
         )
         .unwrap_err();
         assert!(err.contains("non-empty"), "{err}");
+    }
+
+    fn actions_text() -> &'static str {
+        "\
+auto: true
+actions:
+  sensitive_components: deny
+  sensitive_component_prefixes: kill
+  sensitive_basenames: deny
+  sensitive_suffixes: kill
+  sensitive_component_paths: kill
+  unexpected_exec: log
+  metadata_endpoint: log
+  unusual_connect: log
+files:
+  - path: /home/a/work/app/.env
+    action: kill
+"
+    }
+
+    #[test]
+    fn actions_map_parses_and_a_selector_flag_drops_it() {
+        let config = parse_config(actions_text()).unwrap();
+        let actions = config.actions.expect("actions");
+        assert_eq!(actions.sensitive_components, RuleAction::Deny);
+        assert_eq!(actions.sensitive_basenames, RuleAction::Deny);
+        assert_eq!(actions.sensitive_component_prefixes, RuleAction::Kill);
+        assert_eq!(actions.metadata_endpoint, RuleAction::Log);
+        assert!(config.rules.is_empty());
+        assert_eq!(config.files.len(), 1);
+        let run = resolve(Some(config), FlagSet::default()).unwrap();
+        assert!(run.actions.is_some());
+        assert_eq!(run.files.len(), 1);
+        let ignored = resolve(
+            Some(parse_config(actions_text()).unwrap()),
+            selector_flags(),
+        )
+        .unwrap();
+        assert!(ignored.actions.is_none());
+        assert!(ignored.files.is_empty());
+        assert!(ignored.rules.is_empty());
+    }
+
+    #[test]
+    fn machine_actions_file_parses_when_present() {
+        let text = match std::fs::read_to_string("/etc/asprey/config.yml") {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        if !text.contains("\nactions:") && !text.starts_with("actions:") {
+            return;
+        }
+        let config = parse_config(&text).unwrap_or_else(|err| panic!("{err}"));
+        let actions = config.actions.expect("actions");
+        let policy = config.policy.unwrap_or_else(Policy::builtin);
+        deny_names(&policy, Some(&actions), &config.rules, &config.files)
+            .unwrap_or_else(|err| panic!("{err}"));
+    }
+
+    #[test]
+    fn actions_reject_a_missing_class_a_prefix_deny_and_rules() {
+        let err = parse_config("auto: true\nactions:\n  sensitive_components: deny\n").unwrap_err();
+        assert!(
+            err.contains("actions.sensitive_component_prefixes"),
+            "{err}"
+        );
+
+        let err = parse_config(
+            "\
+auto: true
+actions:
+  sensitive_components: deny
+  sensitive_component_prefixes: deny
+  sensitive_basenames: deny
+  sensitive_suffixes: log
+  sensitive_component_paths: log
+  unexpected_exec: log
+  metadata_endpoint: log
+  unusual_connect: log
+",
+        )
+        .unwrap_err();
+        assert!(err.contains("sensitive_component_prefixes"), "{err}");
+        assert!(err.contains("cannot be deny"), "{err}");
+
+        let err = parse_config(&format!(
+            "{}\nrules:\n  - path: .ssh\n    action: deny\n",
+            actions_text()
+        ))
+        .unwrap_err();
+        assert!(err.contains("actions and rules"), "{err}");
+
+        let err =
+            parse_config("auto: true\nactions:\n  sensitive_components: deny\n  extra: log\n")
+                .unwrap_err();
+        assert!(err.contains("extra"), "{err}");
     }
 
     impl Policy {

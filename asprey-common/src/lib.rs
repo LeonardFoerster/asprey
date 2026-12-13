@@ -44,8 +44,9 @@ pub const SYSCALL_ARGS_SIZE: usize = 48;
 /// most 31 bytes. A longer name cannot be a key.
 pub const DENY_KEY_LEN: usize = 32;
 
-/// Cap on `DENY_COMP` entries. The shipped file uses nine. A few dozen
-/// rules are enough; the map is not a general path index.
+/// Cap on `DENY_COMP` entries. The shipped file inserts the deny
+/// components and the slash-free file denies, one slot per distinct name.
+/// A few dozen names are enough; the map is not a general path index.
 pub const MAX_DENY_COMPONENTS: u32 = 64;
 
 /// Byte offsets of the kernel objects the deny hooks walk. Not CO-RE.

@@ -86,7 +86,7 @@ checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
 
 [[package]]
 name = "asprey"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "asprey-common",
@@ -103,14 +103,14 @@ dependencies = [
 
 [[package]]
 name = "asprey-common"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aya",
 ]
 
 [[package]]
 name = "asprey-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "asprey-common",
  "serde",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "asprey-ebpf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "asprey-common",
  "aya-ebpf",

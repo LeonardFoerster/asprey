@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use asprey_core::{StatusCursor, StatusSample, StatusTracker, format_status_line};
 
+type SampleHook = Arc<dyn Fn(&StatusSample) + Send + Sync>;
+
 pub struct StatusOut {
     tty: File,
     line: String,
@@ -24,7 +26,7 @@ pub struct StatusOut {
     frame_pinned: bool,
     share_stdout: bool,
     share_stderr: bool,
-    on_sample: Option<Arc<dyn Fn(&StatusSample) + Send + Sync>>,
+    on_sample: Option<SampleHook>,
 }
 
 impl StatusOut {

@@ -19,15 +19,15 @@ use std::time::{Duration, Instant};
 
 use asprey_common::{TrackedProc, kind_name};
 use asprey_core::{
-    AGENTS_CONFIG_PATH, ALERT_SENSITIVE_PATH, AgentFile, BOOT_CONFIG_PATH, EmitMode, EnforceAction,
-    EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource, ProcSnapshot,
-    ProcTree, ReconcilePlan, RuleAction, RuleDecision, SeedEdit, Selector, Severity, StatusEvent,
-    StatusTracker, TrackedSeed, TreeUpdate, agents_to_json, apply_agent_file, component_path,
-    enabled_agent_ids, enforce_gate, enforcement_action, event_from_bytes, include_known_agents,
-    installed_agents, interpret, known_agent_ids, list_briefs, load_boot_config, merge_installed,
-    parse_agents, parse_proc_stat, plan_reconcile, plan_sync_seed, read_info, read_install_entries,
-    record_component_match, resolve, resolve_decision, seed_agents, select_tree, task_dir,
-    to_json_line, validate_trace_formats,
+    AGENTS_CONFIG_PATH, AgentBoard, AgentFile, BOOT_CONFIG_PATH, BoardEvent, EmitMode,
+    EnforceAction, EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource,
+    ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusEvent,
+    StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json, alerts_include_medium,
+    apply_agent_file, deny_names, enabled_agent_ids, enforce_gate, enforcement_action,
+    event_from_bytes, include_known_agents, installed_agents, interpret, known_agent_ids,
+    list_briefs, load_boot_config, merge_installed, parse_agents, parse_proc_stat, plan_reconcile,
+    plan_sync_seed, read_info, read_install_entries, record_component_match, resolve,
+    resolve_event, seed_agents, select_tree, task_dir, to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -200,10 +200,11 @@ fn main() -> anyhow::Result<()> {
         PolicySource::Inline(policy) => policy.clone(),
         PolicySource::Builtin => Policy::builtin(),
     };
-    if from_boot {
+    if from_boot && run.actions.is_none() {
         // The file's rules are the only component source. A `policy:` section
         // or `--policy` cannot put this list back. Basenames, suffixes, and
-        // the other lists stay.
+        // the other lists stay. An `actions` run keeps the lists: each class
+        // matches the policy entry of the same name.
         policy.sensitive_components.clear();
     }
     if from_example {
@@ -224,7 +225,11 @@ fn main() -> anyhow::Result<()> {
         );
     }
     log::info!("enforce={}", if run.enforce { "on" } else { "off" });
-    if !run.rules.is_empty() {
+    if let Some(actions) = &run.actions {
+        for (class, action) in actions.classes() {
+            log::info!("action class={class} action={}", action.as_str());
+        }
+    } else if !run.rules.is_empty() {
         for rule in &run.rules {
             log::info!(
                 "rule path={} action={}",
@@ -254,13 +259,15 @@ fn main() -> anyhow::Result<()> {
     log_installed_agents();
 
     ensure_trace_layout()?;
-    let attach_lsm = run.rules.iter().any(|rule| rule.action == RuleAction::Deny);
-    let mut probe = load::load(attach_lsm)?;
-    load::fill_deny(&mut probe, &run.rules)?;
+    let deny_names = deny_names(&policy, run.actions.as_ref(), &run.rules, &run.files)
+        .map_err(|err| anyhow::anyhow!("{err}. Refusing to attach"))?;
+    let mut probe = load::load(!deny_names.is_empty())?;
+    load::fill_deny(&mut probe, &deny_names)?;
     let mut tree = ProcTree::new();
     let mut output = EventOut::open(run.log_file.as_deref())?;
     let our_pid = process::id();
     let running = Arc::new(AtomicBool::new(true));
+    session.attach_running(Arc::clone(&running));
     {
         let running = Arc::clone(&running);
         ctrlc::set_handler(move || running.store(false, Ordering::SeqCst))?;
@@ -271,6 +278,8 @@ fn main() -> anyhow::Result<()> {
 
     let mut next_discover = Instant::now() + discover_every;
     let mut next_stats = stats_every.map(|every| Instant::now() + every);
+    let mut next_board_publish = Instant::now();
+    let mut next_board_age = Instant::now() + Duration::from_secs(1);
     let mut metrics = Metrics::default();
     let mut tracker = status.as_ref().map(|_| {
         StatusTracker::new(
@@ -278,6 +287,8 @@ fn main() -> anyhow::Result<()> {
             Duration::from_millis(status_hold_ms),
         )
     });
+    let mode = dashboard_mode(&run, !deny_names.is_empty());
+    let mut board = AgentBoard::with_mode(Duration::from_millis(status_hold_ms), mode);
     let mut status_refresh = status
         .as_ref()
         .map(|_| StatusRefresh::new(Duration::from_millis(status_refresh_ms)));
@@ -285,11 +296,14 @@ fn main() -> anyhow::Result<()> {
     if tree.is_empty() {
         log::warn!("no process matched the selector yet; rescanning");
     }
+    publish_agents(&mut board, &tree, &session);
     let finish_status = FinishStatus(status.as_deref());
     touch_status(&mut tracker, &mut status_refresh, status.as_deref(), false);
 
     while running.load(Ordering::SeqCst) {
         let mut drained = false;
+        let mut board_dirty = false;
+        let mut board_urgent = false;
         // Copy each record out of the ring before touching `TRACKED`. The
         // ring item borrows `probe`, and enforcement reads the map on that
         // same probe.
@@ -318,18 +332,20 @@ fn main() -> anyhow::Result<()> {
                 log_updates(&observation.updates);
                 // `deny` already returned EPERM from the LSM hook. `kill` is
                 // applied here because the tracepoint cannot fail the syscall.
-                // Only a rule whose action is `kill` signals. A built-in
-                // sensitive path stays `log`.
-                let builtin_sensitive = observation.alerts.contains(&ALERT_SENSITIVE_PATH);
-                let decision = match component_path(event.kind, &observation.target) {
-                    Some(path) => resolve_decision(path, &run.rules, &run.files, builtin_sensitive),
-                    None => RuleDecision {
-                        action: None,
-                        component_hit: false,
-                        file_hit: false,
-                        rule: String::new(),
-                    },
-                };
+                // With no `actions` map, only a rule whose action is `kill`
+                // signals, and a built-in sensitive path stays `log`. With
+                // `actions`, the class action is the decision. `enforce` does
+                // not change it. A `files` entry still applies, and the
+                // stricter action wins.
+                let hit = policy.detection_hit(event.kind, &observation.target);
+                let decision = resolve_event(
+                    event.kind,
+                    &observation.target,
+                    hit,
+                    run.actions.as_ref(),
+                    &run.rules,
+                    &run.files,
+                );
                 if decision.component_hit || decision.file_hit {
                     record_component_match(&mut observation);
                 }
@@ -383,6 +399,31 @@ fn main() -> anyhow::Result<()> {
                     }
                     None => false,
                 };
+                let board_rule = if !decision.rule.is_empty() {
+                    decision.rule.as_str()
+                } else {
+                    observation.alerts.first().copied().unwrap_or("")
+                };
+                board.observe(
+                    Instant::now(),
+                    BoardEvent {
+                        root_pid: event.root_pid,
+                        kind: event.kind,
+                        target: &observation.target,
+                        comm: &observation.comm,
+                        rule: board_rule,
+                        severity: observation.severity,
+                        blocked,
+                        denied: blocked && decision.action == Some(RuleAction::Deny),
+                        high: observation.severity == Some(Severity::High),
+                        medium: observation.severity == Some(Severity::Medium)
+                            || alerts_include_medium(&observation.alerts),
+                    },
+                );
+                board_dirty = true;
+                if blocked || observation.severity.is_some() {
+                    board_urgent = true;
+                }
                 if let Some(tracker) = tracker.as_mut() {
                     tracker.observe(
                         Instant::now(),
@@ -446,6 +487,7 @@ fn main() -> anyhow::Result<()> {
         if Instant::now() >= next_discover {
             sync_targets(&mut probe, &mut tree, proc_root, &selector, our_pid)?;
             next_discover = Instant::now() + discover_every;
+            board_dirty = true;
         }
         if let Some(due) = next_stats
             && Instant::now() >= due
@@ -455,6 +497,14 @@ fn main() -> anyhow::Result<()> {
         }
 
         touch_status(&mut tracker, &mut status_refresh, status.as_deref(), false);
+        if session.is_frame() {
+            let now = Instant::now();
+            if board_urgent || (board_dirty && now >= next_board_publish) || now >= next_board_age {
+                publish_agents(&mut board, &tree, &session);
+                next_board_publish = now + Duration::from_millis(100);
+                next_board_age = now + Duration::from_secs(1);
+            }
+        }
         if !running.load(Ordering::SeqCst) {
             break;
         }
@@ -481,6 +531,33 @@ impl Drop for FinishStatus<'_> {
             out.lock().unwrap_or_else(|err| err.into_inner()).finish();
         }
     }
+}
+
+fn dashboard_mode(run: &asprey_core::ResolvedRun, has_deny: bool) -> &'static str {
+    let has_kill = run.enforce
+        || run.rules.iter().any(|r| r.action == RuleAction::Kill)
+        || run.files.iter().any(|f| f.action == RuleAction::Kill)
+        || run.actions.as_ref().is_some_and(|actions| {
+            actions
+                .classes()
+                .iter()
+                .any(|(_, action)| *action == RuleAction::Kill)
+        });
+    match (has_deny, has_kill) {
+        (true, true) => "ENFORCE",
+        (true, false) => "DENY",
+        (false, true) => "KILL",
+        (false, false) => "OBSERVE",
+    }
+}
+
+fn publish_agents(board: &mut AgentBoard, tree: &ProcTree, session: &Session) {
+    if !session.is_frame() {
+        return;
+    }
+    let present = agent_presence(tree.tasks());
+    let snapshot = board.sample_snapshot(Instant::now(), &present);
+    session.show_board(snapshot);
 }
 
 fn touch_status(
@@ -766,10 +843,10 @@ fn install_entries() -> Vec<InstallEntry> {
             entries.extend(read_install_entries(&dir));
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            entries.extend(read_install_entries(&Path::new(&home).join(".local/bin")));
-        }
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        entries.extend(read_install_entries(&Path::new(&home).join(".local/bin")));
     }
     entries
 }

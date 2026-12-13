@@ -1,24 +1,115 @@
 auto: true
 alerts_only: true
-# Log enforce=on. A kill rule sends SIGKILL. A built-in sensitive path stays an alert.
+# Log enforce=on. The class map below decides deny, kill, and log.
+# enforce does not change a class action.
 enforce: true
 log_file: /var/log/asprey/events.json
-rules:
-  - path: .ssh
+# One action per detection class. Mutually exclusive with `rules`.
+# Components are denied from policy.sensitive_components. Suffixes and
+# component paths kill. The basename class, the .env prefix, and the
+# medium classes stay alerts. Key filenames in `files` are denied.
+actions:
+  sensitive_components: deny
+  sensitive_component_prefixes: log
+  sensitive_basenames: log
+  sensitive_suffixes: kill
+  sensitive_component_paths: kill
+  unexpected_exec: log
+  metadata_endpoint: log
+  unusual_connect: log
+# Deny on this list is a name with no '/'. That name goes into DENY_COMP.
+# credentials, secrets.json, and .envrc stay alerts through the basename
+# class. .netrc is already a denied component and is stored once.
+files:
+  - path: "id_rsa"
     action: deny
-  - path: .aws
+  - path: "id_dsa"
     action: deny
-  - path: .gnupg
+  - path: "id_ecdsa"
     action: deny
-  - path: .netrc
+  - path: "id_ed25519"
     action: deny
-  - path: .kube
+  - path: ".netrc"
     action: deny
-  - path: .docker
+  - path: ".pgpass"
     action: deny
-  - path: .azure
+  - path: ".npmrc"
     action: deny
-  - path: .password-store
+  - path: ".pypirc"
     action: deny
-  - path: .secrets
+  - path: ".git-credentials"
     action: deny
+  - path: ".htpasswd"
+    action: deny
+  - path: "kubeconfig"
+    action: deny
+  - path: "service-account.json"
+    action: deny
+# Detection lists. Equal to Policy::builtin() until this file is edited.
+# This section replaces the compiled lists. It does not merge. An actions
+# run keeps sensitive_components, so a name added there is denied. A
+# basename stays an alert. A suffix or a component path is killed.
+policy:
+  sensitive_components:
+    - ".ssh"
+    - ".aws"
+    - ".gnupg"
+    - ".netrc"
+    - ".kube"
+    - ".docker"
+    - ".azure"
+    - ".password-store"
+    - ".secrets"
+  sensitive_component_prefixes:
+    - ".env"
+  sensitive_basenames:
+    - "id_rsa"
+    - "id_dsa"
+    - "id_ecdsa"
+    - "id_ed25519"
+    - "credentials"
+    - "credentials.json"
+    - "credentials.yml"
+    - "credentials.yaml"
+    - "secrets.json"
+    - "secrets.yaml"
+    - "secrets.yml"
+    - ".netrc"
+    - ".pgpass"
+    - ".npmrc"
+    - ".pypirc"
+    - ".git-credentials"
+    - ".htpasswd"
+    - ".envrc"
+    - "kubeconfig"
+    - "service-account.json"
+  sensitive_suffixes:
+    - "/etc/shadow"
+    - "/etc/gshadow"
+    - "/etc/sudoers"
+    - "/etc/sudoers.d"
+  sensitive_component_paths:
+    - ".config/gh"
+    - ".config/gcloud"
+    - ".local/share/keyrings"
+  alert_exec_basenames:
+    - "nc"
+    - "ncat"
+    - "netcat"
+    - "socat"
+    - "nmap"
+    - "tcpdump"
+    - "mitmproxy"
+    - "ngrok"
+    - "chisel"
+    - "proxychains"
+    - "proxychains4"
+    - "masscan"
+  metadata_addrs:
+    - "169.254.169.254"
+    - "169.254.170.2"
+    - "fd00:ec2::254"
+  unusual_ports:
+    - 4444
+    - 1337
+    - 31337

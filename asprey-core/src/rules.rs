@@ -1,13 +1,16 @@
 //! One path component, one action. `Deny` is stricter than `Kill`, and
 //! `Kill` is stricter than `Log`. A path is never both denied and killed.
 
-use asprey_common::{KIND_CONNECT, KIND_EXEC, KIND_OPEN};
+use asprey_common::{DENY_KEY_LEN, KIND_CONNECT, KIND_EXEC, KIND_OPEN, MAX_DENY_COMPONENTS};
 use serde::Deserialize;
 
-/// What to do when a path component matches.
+use crate::policy::{DetectionHit, Policy};
+
+/// What to do when a path matches.
 ///
-/// A built-in `sensitive_path` hit cannot be [`RuleAction::Deny`]. Only a
-/// component rule can deny.
+/// A built-in `sensitive_path` hit is not itself [`RuleAction::Deny`].
+/// Deny comes from a component rule, a class set to deny, or a slash-free
+/// `files` entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleAction {
@@ -65,7 +68,8 @@ pub struct RuleDecision {
     pub rule: String,
 }
 
-/// One userspace file. `deny` is not a valid action. The cap is [`MAX_FILE_RULES`].
+/// One userspace file. `deny` is valid only when `path` has no `/`.
+/// The cap is [`MAX_FILE_RULES`].
 pub const MAX_FILE_RULES: usize = 256;
 
 /// A path or a basename, matched against the syscall string.
@@ -131,7 +135,7 @@ pub fn resolve_decision(
             Some(current) => current.stricter(file.action),
             None => file.action,
         };
-        // A file path is not a deny-map key, so it does not keep a rule name.
+        // The file path is not the component or class name on the denied line.
         if chosen.is_none_or(|current| next != current) {
             rule_name.clear();
         }
@@ -176,6 +180,255 @@ pub fn resolve_action(
     builtin_sensitive: bool,
 ) -> Option<RuleAction> {
     resolve_decision(path, rules, &[], builtin_sensitive).action
+}
+
+/// One action for each detection class.
+///
+/// `deny` is valid on `sensitive_components` and `sensitive_basenames`.
+/// The other six classes are `kill` or `log`. `enforce` is not an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DetectionActions {
+    pub sensitive_components: RuleAction,
+    pub sensitive_component_prefixes: RuleAction,
+    pub sensitive_basenames: RuleAction,
+    pub sensitive_suffixes: RuleAction,
+    pub sensitive_component_paths: RuleAction,
+    pub unexpected_exec: RuleAction,
+    pub metadata_endpoint: RuleAction,
+    pub unusual_connect: RuleAction,
+}
+
+impl DetectionActions {
+    pub fn classes(self) -> [(&'static str, RuleAction); 8] {
+        [
+            ("sensitive_components", self.sensitive_components),
+            (
+                "sensitive_component_prefixes",
+                self.sensitive_component_prefixes,
+            ),
+            ("sensitive_basenames", self.sensitive_basenames),
+            ("sensitive_suffixes", self.sensitive_suffixes),
+            ("sensitive_component_paths", self.sensitive_component_paths),
+            ("unexpected_exec", self.unexpected_exec),
+            ("metadata_endpoint", self.metadata_endpoint),
+            ("unusual_connect", self.unusual_connect),
+        ]
+    }
+}
+
+/// The action for one event.
+///
+/// `actions` set uses the class map. A `files` entry still applies, and the
+/// stricter action wins. `rules` are not consulted on that path. `actions`
+/// absent is [`resolve_decision`]: component rules, then a built-in sensitive
+/// path as `log`, then files. A connect that is not a unix path has no
+/// component decision when `actions` is absent.
+pub fn resolve_event(
+    kind: u32,
+    target: &str,
+    hit: DetectionHit,
+    actions: Option<&DetectionActions>,
+    rules: &[ComponentRule],
+    files: &[FileRule],
+) -> RuleDecision {
+    let Some(actions) = actions else {
+        let builtin = hit.has_sensitive_path();
+        return match component_path(kind, target) {
+            Some(path) => resolve_decision(path, rules, files, builtin),
+            None => RuleDecision {
+                action: None,
+                component_hit: false,
+                file_hit: false,
+                rule: String::new(),
+            },
+        };
+    };
+    let matched = matching_class(hit, actions);
+    let mut decision = RuleDecision {
+        action: matched.map(|(action, _)| action),
+        component_hit: false,
+        file_hit: false,
+        rule: matched
+            .map(|(_, class)| class.to_string())
+            .unwrap_or_default(),
+    };
+    let Some(path) = component_path(kind, target) else {
+        return decision;
+    };
+    let Some(file) = winning_file(path, files) else {
+        return decision;
+    };
+    decision.file_hit = true;
+    let next = match decision.action {
+        Some(current) => current.stricter(file.action),
+        None => file.action,
+    };
+    // The file path is not a class name. A stricter file replaces the class.
+    if decision.action.is_none_or(|current| next != current) {
+        decision.rule.clear();
+    }
+    decision.action = Some(next);
+    decision
+}
+
+fn matching_class(
+    hit: DetectionHit,
+    actions: &DetectionActions,
+) -> Option<(RuleAction, &'static str)> {
+    let mut best: Option<(RuleAction, &'static str)> = None;
+    for (on, action, class) in [
+        (
+            hit.sensitive_components,
+            actions.sensitive_components,
+            "sensitive_components",
+        ),
+        (
+            hit.sensitive_component_prefixes,
+            actions.sensitive_component_prefixes,
+            "sensitive_component_prefixes",
+        ),
+        (
+            hit.sensitive_basenames,
+            actions.sensitive_basenames,
+            "sensitive_basenames",
+        ),
+        (
+            hit.sensitive_suffixes,
+            actions.sensitive_suffixes,
+            "sensitive_suffixes",
+        ),
+        (
+            hit.sensitive_component_paths,
+            actions.sensitive_component_paths,
+            "sensitive_component_paths",
+        ),
+        (
+            hit.unexpected_exec,
+            actions.unexpected_exec,
+            "unexpected_exec",
+        ),
+        (
+            hit.metadata_endpoint,
+            actions.metadata_endpoint,
+            "metadata_endpoint",
+        ),
+        (
+            hit.unusual_connect,
+            actions.unusual_connect,
+            "unusual_connect",
+        ),
+    ] {
+        if !on {
+            continue;
+        }
+        best = Some(match best {
+            Some((prev, name)) if prev.rank() >= action.rank() => (prev, name),
+            _ => (action, class),
+        });
+    }
+    best
+}
+
+/// Names inserted into `DENY_COMP`.
+///
+/// An `actions` run contributes the deny components and deny basenames.
+/// A `rules` run contributes the deny components. A `files` entry whose
+/// action is `deny` contributes its path. That path has no `/`. A name
+/// already stored is kept once. `kill` and `log` insert nothing.
+pub fn deny_names(
+    policy: &Policy,
+    actions: Option<&DetectionActions>,
+    rules: &[ComponentRule],
+    files: &[FileRule],
+) -> Result<Vec<String>, String> {
+    let mut names = match actions {
+        Some(actions) => deny_names_for_actions(policy, actions)?,
+        None => {
+            let incoming: Vec<String> = rules
+                .iter()
+                .filter(|rule| rule.action == RuleAction::Deny)
+                .map(|rule| rule.path.clone())
+                .collect();
+            let mut names = Vec::new();
+            push_deny_names(&mut names, "rules", &incoming, false)?;
+            names
+        }
+    };
+    let incoming: Vec<String> = files
+        .iter()
+        .filter(|file| file.action == RuleAction::Deny)
+        .map(|file| file.path.clone())
+        .collect();
+    push_deny_names(&mut names, "files", &incoming, true)?;
+    Ok(names)
+}
+
+/// `DENY_COMP` names for an `actions` run.
+///
+/// A `deny` component and a `deny` basename are both exact dentry names.
+/// The hook matches that name anywhere in the walk, so a basename also
+/// denies a directory of that name. `kill` and `log` insert nothing. A name
+/// that is both a component and a basename is stored once.
+pub fn deny_names_for_actions(
+    policy: &Policy,
+    actions: &DetectionActions,
+) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    if actions.sensitive_components == RuleAction::Deny {
+        push_deny_names(
+            &mut names,
+            "sensitive_components",
+            &policy.sensitive_components,
+            false,
+        )?;
+    }
+    if actions.sensitive_basenames == RuleAction::Deny {
+        push_deny_names(
+            &mut names,
+            "sensitive_basenames",
+            &policy.sensitive_basenames,
+            true,
+        )?;
+    }
+    Ok(names)
+}
+
+fn push_deny_names(
+    names: &mut Vec<String>,
+    label: &str,
+    incoming: &[String],
+    skip_known: bool,
+) -> Result<(), String> {
+    for (index, path) in incoming.iter().enumerate() {
+        if path.is_empty() {
+            return Err(format!("{label} entry is empty"));
+        }
+        if path.contains('/') {
+            return Err(format!("{label} entry \"{path}\" contains '/'"));
+        }
+        if path == "." || path == ".." {
+            return Err(format!("{label} entry \"{path}\" is not a component"));
+        }
+        if path.len() > DENY_KEY_LEN - 1 {
+            return Err(format!(
+                "{label} entry \"{path}\" is longer than {} bytes",
+                DENY_KEY_LEN - 1
+            ));
+        }
+        if incoming[..index].iter().any(|earlier| earlier == path) {
+            return Err(format!("duplicate {label} entry \"{path}\""));
+        }
+        if skip_known && names.iter().any(|have| have == path) {
+            continue;
+        }
+        if names.len() >= MAX_DENY_COMPONENTS as usize {
+            return Err(format!(
+                "deny names exceed {MAX_DENY_COMPONENTS}; the map holds {MAX_DENY_COMPONENTS}"
+            ));
+        }
+        names.push(path.clone());
+    }
+    Ok(())
 }
 
 /// Path a component rule sees. Open and exec use the syscall string. A unix
@@ -416,6 +669,164 @@ mod tests {
         assert_eq!(
             resolve_action("/home/a/../.ssh/config", &ssh, false),
             Some(RuleAction::Deny)
+        );
+    }
+
+    fn class_actions(components: RuleAction, basenames: RuleAction) -> DetectionActions {
+        DetectionActions {
+            sensitive_components: components,
+            sensitive_component_prefixes: RuleAction::Kill,
+            sensitive_basenames: basenames,
+            sensitive_suffixes: RuleAction::Kill,
+            sensitive_component_paths: RuleAction::Kill,
+            unexpected_exec: RuleAction::Kill,
+            metadata_endpoint: RuleAction::Log,
+            unusual_connect: RuleAction::Log,
+        }
+    }
+
+    #[test]
+    fn class_action_is_the_stricter_hit_and_ignores_enforce() {
+        let actions = class_actions(RuleAction::Log, RuleAction::Deny);
+        let policy = Policy::builtin();
+        let nested = policy.detection_hit(KIND_EXEC, "/home/a/.ssh/nc");
+        let decision = resolve_event(
+            KIND_EXEC,
+            "/home/a/.ssh/nc",
+            nested,
+            Some(&actions),
+            &[],
+            &[],
+        );
+        assert_eq!(decision.action, Some(RuleAction::Kill));
+        assert_eq!(decision.rule, "unexpected_exec");
+        assert!(!decision.component_hit);
+
+        let key = policy.detection_hit(KIND_OPEN, "/tmp/id_ed25519");
+        let decision = resolve_event(KIND_OPEN, "/tmp/id_ed25519", key, Some(&actions), &[], &[]);
+        assert_eq!(decision.action, Some(RuleAction::Deny));
+        assert_eq!(decision.rule, "sensitive_basenames");
+        assert_eq!(crate::enforce::enforcement_action(decision.action), None);
+
+        let meta = policy.detection_hit(KIND_CONNECT, "169.254.169.254:80");
+        let decision = resolve_event(
+            KIND_CONNECT,
+            "169.254.169.254:80",
+            meta,
+            Some(&actions),
+            &[],
+            &[],
+        );
+        assert_eq!(decision.action, Some(RuleAction::Log));
+        assert_eq!(decision.rule, "metadata_endpoint");
+
+        let mut killing_meta = actions;
+        killing_meta.metadata_endpoint = RuleAction::Kill;
+        let decision = resolve_event(
+            KIND_CONNECT,
+            "169.254.169.254:80",
+            meta,
+            Some(&killing_meta),
+            &[],
+            &[],
+        );
+        assert_eq!(decision.action, Some(RuleAction::Kill));
+        assert_eq!(
+            crate::enforce::enforcement_action(decision.action),
+            Some(crate::enforce::EnforceAction::Terminate)
+        );
+
+        let port = policy.detection_hit(KIND_CONNECT, "127.0.0.1:4444");
+        let untouched = resolve_event(KIND_CONNECT, "127.0.0.1:4444", port, None, &[], &[]);
+        assert!(untouched.action.is_none());
+    }
+
+    #[test]
+    fn file_kill_beats_a_class_log_and_class_deny_beats_a_file() {
+        let actions = class_actions(RuleAction::Log, RuleAction::Deny);
+        let policy = Policy::builtin();
+        let files = [file("/home/a/.ssh/config", RuleAction::Kill)];
+        let hit = policy.detection_hit(KIND_OPEN, "/home/a/.ssh/config");
+        let decision = resolve_event(
+            KIND_OPEN,
+            "/home/a/.ssh/config",
+            hit,
+            Some(&actions),
+            &[],
+            &files,
+        );
+        assert_eq!(decision.action, Some(RuleAction::Kill));
+        assert!(decision.rule.is_empty());
+        assert!(decision.file_hit);
+
+        let denied = [file("/tmp/id_ed25519", RuleAction::Kill)];
+        let key = policy.detection_hit(KIND_OPEN, "/tmp/id_ed25519");
+        let decision = resolve_event(
+            KIND_OPEN,
+            "/tmp/id_ed25519",
+            key,
+            Some(&actions),
+            &[],
+            &denied,
+        );
+        assert_eq!(decision.action, Some(RuleAction::Deny));
+        assert_eq!(decision.rule, "sensitive_basenames");
+        assert!(decision.file_hit);
+    }
+
+    #[test]
+    fn deny_names_keep_a_shared_basename_once() {
+        let mut policy = Policy::builtin();
+        policy.sensitive_components = vec![".ssh".to_string(), ".netrc".to_string()];
+        policy.sensitive_basenames = vec![".netrc".to_string(), "id_ed25519".to_string()];
+        let both = class_actions(RuleAction::Deny, RuleAction::Deny);
+        assert_eq!(
+            deny_names_for_actions(&policy, &both).unwrap(),
+            vec![
+                ".ssh".to_string(),
+                ".netrc".to_string(),
+                "id_ed25519".to_string()
+            ]
+        );
+        let basenames = class_actions(RuleAction::Log, RuleAction::Deny);
+        assert_eq!(
+            deny_names_for_actions(&policy, &basenames).unwrap(),
+            vec![".netrc".to_string(), "id_ed25519".to_string()]
+        );
+        let none = class_actions(RuleAction::Log, RuleAction::Log);
+        assert!(deny_names_for_actions(&policy, &none).unwrap().is_empty());
+
+        policy.sensitive_basenames = vec!["a/b".to_string()];
+        let err = deny_names_for_actions(&policy, &basenames).unwrap_err();
+        assert!(err.contains("sensitive_basenames"), "{err}");
+        assert!(err.contains('/'), "{err}");
+
+        policy.sensitive_components = (0..65).map(|index| format!("c{index}")).collect();
+        let err = deny_names_for_actions(&policy, &both).unwrap_err();
+        assert!(err.contains("64"), "{err}");
+    }
+
+    #[test]
+    fn deny_names_add_a_slash_free_file_once() {
+        let mut policy = Policy::builtin();
+        policy.sensitive_components = vec![".netrc".to_string()];
+        let actions = class_actions(RuleAction::Deny, RuleAction::Log);
+        let files = [
+            file(".netrc", RuleAction::Deny),
+            file("id_ed25519", RuleAction::Deny),
+            file("/etc/shadow", RuleAction::Kill),
+        ];
+        assert_eq!(
+            deny_names(&policy, Some(&actions), &[], &files).unwrap(),
+            vec![".netrc".to_string(), "id_ed25519".to_string()]
+        );
+        let rules = [
+            rule(".ssh", RuleAction::Deny),
+            rule("work", RuleAction::Log),
+        ];
+        assert_eq!(
+            deny_names(&policy, None, &rules, &files[1..2]).unwrap(),
+            vec![".ssh".to_string(), "id_ed25519".to_string()]
         );
     }
 }

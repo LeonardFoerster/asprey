@@ -1,5 +1,6 @@
-//! Path, exec, and connect rules. This module only classifies. The daemon
-//! terminates a process on `sensitive_path` when `--enforce` is set.
+//! Path, exec, and connect rules. This module only classifies. Which class
+//! fired is [`Policy::detection_hit`]. The action for a class is
+//! [`crate::rules::DetectionActions`]. A `rules` list is the other boot-file shape.
 //!
 //! High severity is credential material and cloud metadata. Medium severity
 //! is an unusual program or an unusual destination. Add a rule by extending
@@ -56,6 +57,39 @@ pub fn max_severity(alerts: &[Alert]) -> Option<Severity> {
         .iter()
         .map(|alert| alert.severity)
         .max_by_key(|severity| severity.rank())
+}
+
+/// True when a code is `unexpected_exec` or `unusual_connect`.
+/// A high code on the same event does not hide the medium one.
+pub fn alerts_include_medium(codes: &[&str]) -> bool {
+    codes
+        .iter()
+        .any(|code| *code == ALERT_UNEXPECTED_EXEC || *code == ALERT_UNUSUAL_CONNECT)
+}
+
+/// Which detection classes one event hit. Several path classes can be set
+/// together. A connect is a sensitive unix path, or a metadata address, or
+/// an unusual port.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DetectionHit {
+    pub sensitive_components: bool,
+    pub sensitive_component_prefixes: bool,
+    pub sensitive_basenames: bool,
+    pub sensitive_suffixes: bool,
+    pub sensitive_component_paths: bool,
+    pub unexpected_exec: bool,
+    pub metadata_endpoint: bool,
+    pub unusual_connect: bool,
+}
+
+impl DetectionHit {
+    pub fn has_sensitive_path(self) -> bool {
+        self.sensitive_components
+            || self.sensitive_component_prefixes
+            || self.sensitive_basenames
+            || self.sensitive_suffixes
+            || self.sensitive_component_paths
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -187,45 +221,70 @@ impl Policy {
     /// address (`1.2.3.4:443`, `[2001::1]:80`, `unix:/tmp/sock`).
     /// Fork and exit never alert.
     pub fn alerts(&self, kind: u32, target: &str) -> Vec<Alert> {
+        let hit = self.detection_hit(kind, target);
         let mut out = Vec::new();
-        if (kind == KIND_OPEN || kind == KIND_EXEC) && self.path_is_sensitive(target) {
+        if hit.has_sensitive_path() {
             out.push(Alert::new(ALERT_SENSITIVE_PATH, Severity::High));
         }
-        if kind == KIND_CONNECT {
-            if let Some(path) = target.strip_prefix("unix:")
-                && self.path_is_sensitive(path)
-            {
-                out.push(Alert::new(ALERT_SENSITIVE_PATH, Severity::High));
-            } else if self.connect_is_metadata(target) {
-                out.push(Alert::new(ALERT_METADATA_ENDPOINT, Severity::High));
-            } else if self.connect_is_unusual(target) {
-                out.push(Alert::new(ALERT_UNUSUAL_CONNECT, Severity::Medium));
-            }
+        if hit.metadata_endpoint {
+            out.push(Alert::new(ALERT_METADATA_ENDPOINT, Severity::High));
         }
-        if kind == KIND_EXEC && self.exec_is_unexpected(target) {
+        if hit.unusual_connect {
+            out.push(Alert::new(ALERT_UNUSUAL_CONNECT, Severity::Medium));
+        }
+        if hit.unexpected_exec {
             out.push(Alert::new(ALERT_UNEXPECTED_EXEC, Severity::Medium));
         }
         out
     }
 
-    fn path_is_sensitive(&self, path: &str) -> bool {
-        if path.is_empty() {
-            return false;
+    /// Classes this event matches. [`Self::alerts`] is this hit, turned into codes.
+    pub fn detection_hit(&self, kind: u32, target: &str) -> DetectionHit {
+        let mut hit = DetectionHit::default();
+        let path = if kind == KIND_CONNECT {
+            target.strip_prefix("unix:")
+        } else if kind == KIND_OPEN || kind == KIND_EXEC {
+            Some(target)
+        } else {
+            None
+        };
+        if let Some(path) = path {
+            self.mark_path(&mut hit, path);
         }
-        if self
+        // A sensitive unix path is the connect choice. Metadata and an
+        // unusual port are the later choices, and they are not combined.
+        if kind == KIND_CONNECT && !hit.has_sensitive_path() {
+            if self.connect_is_metadata(target) {
+                hit.metadata_endpoint = true;
+            } else if self.connect_is_unusual(target) {
+                hit.unusual_connect = true;
+            }
+        }
+        if kind == KIND_EXEC && self.exec_is_unexpected(target) {
+            hit.unexpected_exec = true;
+        }
+        hit
+    }
+
+    #[cfg(test)]
+    fn path_is_sensitive(&self, path: &str) -> bool {
+        let mut hit = DetectionHit::default();
+        self.mark_path(&mut hit, path);
+        hit.has_sensitive_path()
+    }
+
+    fn mark_path(&self, hit: &mut DetectionHit, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        hit.sensitive_suffixes = self
             .sensitive_suffixes
             .iter()
-            .any(|suffix| suffix_hit(path, suffix))
-        {
-            return true;
-        }
-        if self
+            .any(|suffix| suffix_hit(path, suffix));
+        hit.sensitive_component_paths = self
             .sensitive_component_paths
             .iter()
-            .any(|sequence| component_path_matches(path, sequence))
-        {
-            return true;
-        }
+            .any(|sequence| component_path_matches(path, sequence));
         let mut last = "";
         for component in path.split('/').filter(|part| !part.is_empty()) {
             last = component;
@@ -234,17 +293,17 @@ impl Policy {
                 .iter()
                 .any(|name| component == name)
             {
-                return true;
+                hit.sensitive_components = true;
             }
             if self
                 .sensitive_component_prefixes
                 .iter()
                 .any(|prefix| prefix_match(component, prefix))
             {
-                return true;
+                hit.sensitive_component_prefixes = true;
             }
         }
-        self.sensitive_basenames.iter().any(|name| last == name)
+        hit.sensitive_basenames = self.sensitive_basenames.iter().any(|name| last == name);
     }
 
     fn exec_is_unexpected(&self, path: &str) -> bool {
@@ -355,6 +414,53 @@ mod tests {
     }
 
     #[test]
+    fn detection_hit_names_each_class() {
+        let policy = Policy::builtin();
+        let ssh = policy.detection_hit(KIND_OPEN, "/home/a/.ssh/config");
+        assert!(ssh.sensitive_components);
+        assert!(!ssh.sensitive_basenames);
+        assert!(ssh.has_sensitive_path());
+
+        let env = policy.detection_hit(KIND_OPEN, "proj/.env.local");
+        assert!(env.sensitive_component_prefixes);
+        assert!(!env.sensitive_components);
+
+        let key = policy.detection_hit(KIND_OPEN, "/tmp/id_ed25519");
+        assert!(key.sensitive_basenames);
+        assert!(!key.sensitive_components);
+
+        let shadow = policy.detection_hit(KIND_OPEN, "/etc/shadow");
+        assert!(shadow.sensitive_suffixes);
+
+        let gh = policy.detection_hit(KIND_OPEN, "/home/a/.config/gh/hosts.yml");
+        assert!(gh.sensitive_component_paths);
+
+        let nested = policy.detection_hit(KIND_EXEC, "/home/a/.ssh/nc");
+        assert!(nested.sensitive_components);
+        assert!(nested.unexpected_exec);
+        assert!(!nested.metadata_endpoint);
+
+        let unix = policy.detection_hit(KIND_CONNECT, "unix:/home/a/.ssh/agent");
+        assert!(unix.sensitive_components);
+        assert!(!unix.metadata_endpoint);
+        assert!(!unix.unusual_connect);
+
+        let meta = policy.detection_hit(KIND_CONNECT, "169.254.169.254:80");
+        assert!(meta.metadata_endpoint);
+        assert!(!meta.has_sensitive_path());
+        assert!(!meta.unusual_connect);
+
+        let port = policy.detection_hit(KIND_CONNECT, "127.0.0.1:4444");
+        assert!(port.unusual_connect);
+        assert!(!port.metadata_endpoint);
+
+        assert_eq!(
+            policy.detection_hit(KIND_OPEN, "/etc/hostname"),
+            DetectionHit::default()
+        );
+    }
+
+    #[test]
     fn alerts_split_high_and_medium() {
         let policy = Policy::builtin();
         assert_eq!(
@@ -417,5 +523,17 @@ mod tests {
         assert!(policy.metadata_addrs.is_empty());
         assert!(policy.unusual_ports.is_empty());
         assert!(policy.sensitive_component_paths.is_empty());
+    }
+
+    #[test]
+    fn medium_codes_are_the_exec_and_the_port() {
+        assert!(alerts_include_medium(&[ALERT_UNEXPECTED_EXEC]));
+        assert!(alerts_include_medium(&[
+            ALERT_SENSITIVE_PATH,
+            ALERT_UNEXPECTED_EXEC
+        ]));
+        assert!(!alerts_include_medium(&[ALERT_SENSITIVE_PATH]));
+        assert!(!alerts_include_medium(&[ALERT_METADATA_ENDPOINT]));
+        assert!(alerts_include_medium(&[ALERT_UNUSUAL_CONNECT]));
     }
 }

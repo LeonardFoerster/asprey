@@ -3,6 +3,7 @@
 //! here so they can be tested without `CAP_BPF`.
 
 mod agents;
+mod board;
 mod config;
 mod decode;
 mod discover;
@@ -21,6 +22,11 @@ pub use agents::{
     apply_agent_file, auto_selector, enabled_agent_ids, include_known_agents, installed_agents,
     known_agent_ids, merge_installed, parse_agents, read_install_entries, seed_agents,
 };
+pub use board::{
+    AgentBoard, AgentBrand, AgentCard, AgentPresence, BoardEvent, BoardSnapshot, CardVerb,
+    DashboardSummary, FeedEvent, FeedKind, Hint, Incident, MAX_FEED_EVENTS, MAX_INCIDENTS,
+    MAX_VERBOSE_EVENTS, agent_presence,
+};
 pub use config::{
     BOOT_CONFIG_PATH, EXAMPLE_CONFIG, FileConfig, FlagSet, LoadedBoot, PolicySource, ResolvedRun,
     load_boot_config, parse_config, resolve,
@@ -36,17 +42,19 @@ pub use observe::{
 };
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,
-    Alert, Policy, Severity,
+    Alert, DetectionHit, Policy, Severity, alerts_include_medium,
 };
 pub use proctree::{ProcTree, TreeUpdate};
 pub use report::{
-    FRAME_HISTORY, FRAME_MIN_COLS, FRAME_MIN_ROWS, FrameInput, Report, ReportFields, ReportKind,
-    ReportTone, TerminalFrame, format_report_line, panel_body, terminal_activity_row,
-    terminal_frame, terminal_panel, terminal_width,
+    EventFilter, FRAME_HISTORY, FRAME_MIN_COLS, FRAME_MIN_ROWS, FrameInput, LeftRowKind, Report,
+    ReportFields, ReportKind, ReportTone, RightRowKind, SPLIT_MIN_COLS, SystemLog, TerminalFrame,
+    columns, format_report_line, panel_body, terminal_activity_row, terminal_frame, terminal_panel,
+    terminal_width,
 };
 pub use rules::{
-    ComponentRule, FileRule, MAX_FILE_RULES, RuleAction, RuleDecision, component_path,
-    resolve_action, resolve_decision,
+    ComponentRule, DetectionActions, FileRule, MAX_FILE_RULES, RuleAction, RuleDecision,
+    component_path, deny_names, deny_names_for_actions, resolve_action, resolve_decision,
+    resolve_event,
 };
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,

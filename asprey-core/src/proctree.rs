@@ -119,6 +119,11 @@ impl ProcTree {
         self.nodes.get(&pid)
     }
 
+    /// Every node, alive or dead. The agent board groups these by root.
+    pub fn tasks(&self) -> impl Iterator<Item = &TaskNode> {
+        self.nodes.values()
+    }
+
     /// Session directory recorded for the root. Empty when that node is missing.
     pub fn session_cwd(&self, root_pid: u32) -> &str {
         self.nodes

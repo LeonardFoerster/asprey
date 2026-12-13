@@ -25,9 +25,10 @@ use asprey_common::{
     MAX_DENY_COMPONENTS, MAX_TRACKED, PATH_DENTRY_OFF, QSTR_NAME_OFF, RING_BUF_BYTES,
     SYSCALL_ARGS_OFF, TrackedProc,
 };
+use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{
     bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid, bpf_ktime_get_ns,
-    bpf_probe_read_kernel, bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
+    bpf_loop, bpf_probe_read_kernel, bpf_probe_read_kernel_buf, bpf_probe_read_kernel_str_bytes,
     bpf_probe_read_user, bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::macros::{lsm, map, tracepoint};
@@ -54,8 +55,8 @@ static DENY_COMP: HashMap<[u8; DENY_KEY_LEN], u8> =
 
 /// Stop at the root, or allow the call if a path is deeper than this.
 const WALK_MAX: usize = 40;
-/// `struct sockaddr_un` path, not counting the family.
-const UNIX_PATH_MAX: usize = 108;
+/// `sun_path` in `sockaddr_un`. The hook copies this many bytes once.
+const UNIX_PATH_MAX: u32 = 108;
 
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BUF_BYTES, 0);
@@ -441,67 +442,162 @@ fn name_denied(dentry: *const u8) -> bool {
     deny_hit(&key)
 }
 
-/// Not inlined: the path buffer stays off the dentry walk's stack.
-#[inline(never)]
+/// Bytes of one unix path, plus the component being matched.
+///
+/// Lives on the stack and is the `bpf_loop` context. `name` is first so it
+/// is 8-byte aligned: the callback clears it with four `u64` stores, and
+/// that prefix is the `DENY_COMP` key. The verifier repeats `unix_step`
+/// until this state stops changing. A byte-wise zero or a match on each
+/// slot does not settle before the 1,000,000-instruction cap, and
+/// `lsm_sk_connect` then fails to load.
+#[repr(C, align(8))]
+struct UnixScan {
+    name: [u8; DENY_KEY_LEN],
+    max: u32,
+    len: u32,
+    denied: u8,
+    _pad: [u8; 7],
+    path: [u8; UNIX_PATH_MAX as usize],
+}
+
+const _: () = assert!(core::mem::size_of::<UnixScan>() == 160);
+const _: () = assert!(core::mem::align_of::<UnixScan>() == 8);
+const _: () = assert!(core::mem::offset_of!(UnixScan, name) == 0);
+const _: () = assert!(core::mem::offset_of!(UnixScan, max) == 32);
+const _: () = assert!(core::mem::offset_of!(UnixScan, len) == 36);
+const _: () = assert!(core::mem::offset_of!(UnixScan, denied) == 40);
+const _: () = assert!(core::mem::offset_of!(UnixScan, path) == 48);
+const _: () = assert!(DENY_KEY_LEN == 32);
+
 fn unix_denied(addr: *const u8, addrlen: i32) -> bool {
+    // Family is 2 bytes. A shorter sockaddr has no path.
     if addr.is_null() || addrlen < 3 {
         return false;
     }
+    // `socket_connect` runs after the kernel has copied the user sockaddr.
+    // The pointer is kernel memory. A user read fails and would never match.
     let Ok(family) = (unsafe { bpf_probe_read_kernel::<u16>(addr.cast()) }) else {
         return false;
     };
     if family != AF_UNIX {
         return false;
     }
-    let mut limit = (addrlen as usize).saturating_sub(2);
-    if limit > UNIX_PATH_MAX {
-        limit = UNIX_PATH_MAX;
+    let mut max = (addrlen as u32).saturating_sub(2);
+    if max > UNIX_PATH_MAX {
+        max = UNIX_PATH_MAX;
     }
-    // One read of the path. Rebuilding the key with `key = [0u8; N]` inside
-    // the walk is a memset the verifier counts once per byte.
-    let mut buf = [0u8; UNIX_PATH_MAX];
-    if unsafe { bpf_probe_read_kernel_buf(addr.wrapping_add(2), &mut buf) }.is_err() {
+    if max == 0 {
         return false;
     }
-    // A leading NUL is an abstract socket. It has no path components.
-    if buf[0] == 0 {
-        return false;
+    // No `[0; N]` fill. That lowers to `memset`, which the verifier unrolls
+    // once per callback state. `path` is filled by the probe read below.
+    let mut raw = core::mem::MaybeUninit::<UnixScan>::uninit();
+    let scan = raw.as_mut_ptr();
+    unsafe {
+        core::ptr::addr_of_mut!((*scan).max).write(max);
+        core::ptr::addr_of_mut!((*scan).len).write(0);
+        core::ptr::addr_of_mut!((*scan).denied).write(0);
+        clear_name(core::ptr::addr_of_mut!((*scan).name).cast());
+        let path = core::ptr::addr_of_mut!((*scan).path);
+        // One copy of all 108 bytes. `unix_step` does not read past `max`.
+        // A fault (short kernel object) allows the call.
+        if bpf_probe_read_kernel_buf(addr.wrapping_add(2), &mut *path).is_err() {
+            return false;
+        }
+        // Abstract sockets start with a NUL and do not match.
+        if (*path)[0] == 0 {
+            return false;
+        }
+        let step: fn(u64, *mut c_void) -> i64 = unix_step;
+        bpf_loop(UNIX_PATH_MAX, step as *mut c_void, scan.cast(), 0);
+        (*scan).denied != 0
     }
-    let mut key = [0u8; DENY_KEY_LEN];
-    clear_key(&mut key);
-    let mut len = 0usize;
-    let mut too_long = false;
-    let mut index = 0usize;
-    while index < UNIX_PATH_MAX {
-        if index >= limit {
-            break;
-        }
-        let byte = buf[index];
-        if byte == 0 {
-            break;
-        }
-        if byte == b'/' {
-            if component_hit(&key, len, too_long) {
-                return true;
-            }
-            clear_key(&mut key);
-            len = 0;
-            too_long = false;
-        } else if !too_long {
-            if len >= DENY_KEY_LEN - 1 {
-                too_long = true;
-            } else {
-                key[len] = byte;
-                len += 1;
-            }
-        }
-        index += 1;
-    }
-    component_hit(&key, len, too_long)
 }
 
-fn component_hit(key: &[u8; DENY_KEY_LEN], len: usize, too_long: bool) -> bool {
-    !too_long && len > 0 && deny_hit(key)
+/// One path byte. Return 0 to keep walking, 1 to stop.
+///
+/// `index` is the `bpf_loop` counter, in `0..UNIX_PATH_MAX`.
+#[inline(never)]
+fn unix_step(index: u64, ctx: *mut c_void) -> i64 {
+    if index >= u64::from(UNIX_PATH_MAX) {
+        return 1;
+    }
+    let scan = unsafe { &mut *ctx.cast::<UnixScan>() };
+    if scan.denied != 0 {
+        return 1;
+    }
+    let max = scan.max;
+    if max == 0 || max > UNIX_PATH_MAX || index >= u64::from(max) {
+        return 1;
+    }
+    let byte = scan.path[index as usize];
+    if byte == 0 || byte == b'/' {
+        if component_key_denied(&scan.name, scan.len) {
+            scan.denied = 1;
+            return 1;
+        }
+        clear_name(scan.name.as_mut_ptr());
+        scan.len = 0;
+        if byte == 0 {
+            return 1;
+        }
+    } else {
+        push_name(scan, byte);
+    }
+    // Last byte the caller passed. The component has no trailing slash.
+    if index + 1 >= u64::from(max) && component_key_denied(&scan.name, scan.len) {
+        scan.denied = 1;
+        return 1;
+    }
+    if index + 1 >= u64::from(max) {
+        return 1;
+    }
+    0
+}
+
+/// A rule key holds at most 31 bytes. A longer component cannot match.
+#[inline(always)]
+fn push_name(scan: &mut UnixScan, byte: u8) {
+    let len = scan.len;
+    if len >= 31 {
+        scan.len = 32;
+        return;
+    }
+    // One store at a bounded offset. A per-slot match makes the verifier
+    // track every name byte, and the callback state never settles.
+    let slot = (len & 31) as usize;
+    unsafe {
+        scan.name.as_mut_ptr().add(slot).write_volatile(byte);
+    }
+    scan.len = len + 1;
+}
+
+/// Zero the 32-byte component. Four aligned stores, so this does not become
+/// a `memset` the verifier unrolls inside `unix_step`.
+#[inline(always)]
+fn clear_name(name: *mut u8) {
+    let p = name.cast::<u64>();
+    unsafe {
+        p.write_volatile(0);
+        p.add(1).write_volatile(0);
+        p.add(2).write_volatile(0);
+        p.add(3).write_volatile(0);
+    }
+}
+
+#[inline(always)]
+fn component_key_denied(name: &[u8; DENY_KEY_LEN], len: u32) -> bool {
+    if !(1..=31).contains(&len) {
+        return false;
+    }
+    // `name` is the key. Copying it onto a fresh array is a 32-byte walk,
+    // and that walk is repeated for every callback state.
+    let value = unsafe {
+        DENY_COMP
+            .get(&*name.as_ptr().cast::<[u8; DENY_KEY_LEN]>())
+            .copied()
+    };
+    value == Some(1)
 }
 
 fn deny_hit(key: &[u8; DENY_KEY_LEN]) -> bool {
@@ -513,7 +609,7 @@ fn deny_hit(key: &[u8; DENY_KEY_LEN]) -> bool {
 }
 
 /// Four volatile stores. An ordinary write, or `key = [0u8; N]`, becomes a
-/// `memset` the verifier re-explores on every unix path component.
+/// `memset` the verifier re-explores on every dentry in the walk.
 fn clear_key(key: &mut [u8; DENY_KEY_LEN]) {
     const _: () = assert!(DENY_KEY_LEN == 32);
     let words = key.as_mut_ptr().cast::<u64>();

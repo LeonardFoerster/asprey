@@ -1,12 +1,12 @@
 //! Load the embedded eBPF object and attach the tracepoints.
 //!
-//! The three LSM programs are loaded only when a rule denies a component.
-//! A flag-only run, and a run whose rules are only `kill` or `log`, does not
+//! The three LSM programs are loaded only when a deny name will be inserted.
+//! A flag-only run, and a run whose actions are only `kill` or `log`, does not
 //! need BPF LSM. The programs stay in the object either way; `Ebpf::load`
 //! does not verify a program until that program's `load` is called.
 
 use asprey_common::{Counters, DENY_KEY_LEN, TrackedProc};
-use asprey_core::{ComponentRule, RuleAction, validate_deny_layout};
+use asprey_core::validate_deny_layout;
 use aya::Ebpf;
 use aya::maps::{HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::{Lsm, TracePoint};
@@ -131,27 +131,18 @@ pub fn load(attach_lsm: bool) -> anyhow::Result<Probe> {
     })
 }
 
-/// Insert deny components only. A failed insert refuses to attach; the caller
-/// drops `Probe` before the `/proc` scan, so the map is never used half-filled.
-pub fn fill_deny(probe: &mut Probe, rules: &[ComponentRule]) -> anyhow::Result<()> {
-    for rule in rules {
-        if rule.action != RuleAction::Deny {
-            continue;
-        }
-        let bytes = rule.path.as_bytes();
+/// Insert deny names. A failed insert refuses to attach; the caller drops
+/// `Probe` before the `/proc` scan, so the map is never used half-filled.
+pub fn fill_deny(probe: &mut Probe, names: &[String]) -> anyhow::Result<()> {
+    for name in names {
+        let bytes = name.as_bytes();
         if bytes.len() >= DENY_KEY_LEN {
-            anyhow::bail!(
-                "deny component `{}` does not fit the map key. Refusing to attach",
-                rule.path
-            );
+            anyhow::bail!("deny name `{name}` does not fit the map key. Refusing to attach");
         }
         let mut key = [0u8; DENY_KEY_LEN];
         key[..bytes.len()].copy_from_slice(bytes);
         probe.deny.insert(key, 1u8, 0).map_err(|err| {
-            anyhow::anyhow!(
-                "insert deny component `{}`: {err}. Refusing to attach",
-                rule.path
-            )
+            anyhow::anyhow!("insert deny name `{name}`: {err}. Refusing to attach")
         })?;
     }
     Ok(())

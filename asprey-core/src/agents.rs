@@ -59,6 +59,11 @@ const KNOWN: &[KnownAgent] = &[
         names: &["grok"],
         exe_prefixes: &["grok-"],
     },
+    KnownAgent {
+        id: "cursor",
+        names: &["cursor", "cursor-agent"],
+        exe_prefixes: &[],
+    },
 ];
 
 /// Append the catalog to `selector`. Existing pids, names, and cgroups stay.
@@ -303,7 +308,42 @@ mod tests {
     fn auto_selector_is_non_empty_and_the_default_is_empty() {
         assert!(Selector::default().is_empty());
         assert!(!auto_selector().is_empty());
-        assert_eq!(known_agent_ids(), "claude-code,agy,codex,grok");
+        assert_eq!(known_agent_ids(), "claude-code,agy,codex,grok,cursor");
+    }
+
+    #[test]
+    fn cursor_matches_its_names_and_generic_comms_do_not() {
+        let selector = auto_selector();
+        assert!(selector.matches(&proc("cursor", "other")));
+        assert!(selector.matches(&proc("other", "cursor")));
+        assert!(selector.matches(&proc("cursor-agent", "cursor-agent")));
+        assert!(selector.matches(&proc("other", "cursor-agent")));
+        assert!(!selector.matches(&proc("agent", "agent")));
+        assert!(!selector.matches(&proc("node", "node")));
+        assert!(!selector.matches(&proc("python", "python")));
+        assert!(!selector.matches(&proc("cursor-agent-extra", "cursor-agent-extra")));
+
+        let entries = [
+            InstallEntry {
+                path: "/opt/bin/cursor".to_string(),
+                name: "cursor".to_string(),
+                link_leaf: None,
+            },
+            InstallEntry {
+                path: "/opt/bin/cursor-agent".to_string(),
+                name: "cursor-agent".to_string(),
+                link_leaf: None,
+            },
+        ];
+        let found = installed_agents(&entries);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "cursor");
+        assert_eq!(found[0].path, "/opt/bin/cursor");
+        let seeded = seed_agents(&entries);
+        assert_eq!(
+            seeded.agents[0].names,
+            vec!["cursor".to_string(), "cursor-agent".to_string()]
+        );
     }
 
     #[test]
