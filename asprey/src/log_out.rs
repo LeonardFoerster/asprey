@@ -96,6 +96,7 @@ struct Shared {
     wake_w: AtomicI32,
     wake_r: AtomicI32,
     ui_thread: Mutex<Option<JoinHandle<()>>>,
+    ui_hub: Mutex<Option<Arc<crate::ui_log::UiHub>>>,
 }
 
 /// Handle the daemon keeps so it can restore the terminal.
@@ -173,6 +174,7 @@ pub fn install() -> anyhow::Result<Session> {
         wake_w: AtomicI32::new(wake_w),
         wake_r: AtomicI32::new(wake_r),
         ui_thread: Mutex::new(None),
+        ui_hub: Mutex::new(None),
     });
 
     let env = env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info"))
@@ -243,8 +245,90 @@ impl Session {
         }
     }
 
+    pub fn attach_ui_hub(&self, hub: Arc<crate::ui_log::UiHub>) {
+        *self
+            .shared
+            .ui_hub
+            .lock()
+            .unwrap_or_else(|err| err.into_inner()) = Some(hub);
+    }
+
+    pub fn has_ui_clients(&self) -> bool {
+        self.shared
+            .ui_hub
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .is_some_and(|hub| hub.has_clients())
+    }
+
+    pub fn tui_pid(&self) -> Option<u32> {
+        self.shared
+            .ui_hub
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .and_then(|hub| hub.tui_pid())
+    }
+
+    pub fn wants_board(&self) -> bool {
+        self.is_frame() || self.has_ui_clients()
+    }
+
+    pub fn take_new_ui_client(&self) -> bool {
+        self.shared
+            .ui_hub
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .as_ref()
+            .is_some_and(|hub| hub.take_new_client())
+    }
+
+    pub fn publish_status(&self, phase: &str, detail: &str) {
+        let hub = self
+            .shared
+            .ui_hub
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(hub) = hub {
+            hub.write_status(phase, detail);
+        }
+    }
+
+    pub fn push_report(&self, report: Report) {
+        if lock_paint(&self.shared).surface == Surface::Frame {
+            push_frame(&self.shared, report);
+        }
+    }
+
+    pub fn set_phase(&self, phase: String, detail: String) {
+        let wake_fd = self.shared.wake_w.load(Ordering::Relaxed);
+        {
+            let mut guard = lock_paint(&self.shared);
+            if guard.surface != Surface::Frame {
+                return;
+            }
+            guard.phase_label = Some(phase);
+            guard.phase_detail = detail;
+            if !guard.paused {
+                guard.repaint();
+            }
+        }
+        wake(wake_fd);
+    }
+
     /// Replace the dashboard snapshot and redraw when the wide frame is up.
     pub fn show_board(&self, snapshot: BoardSnapshot) {
+        let hub = self
+            .shared
+            .ui_hub
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone();
+        if let Some(hub) = hub {
+            hub.write_board(&snapshot);
+        }
         let wake_fd = self.shared.wake_w.load(Ordering::Relaxed);
         let changed = {
             let mut guard = lock_paint(&self.shared);
@@ -317,7 +401,22 @@ impl Log for Logger {
         let report = classify(record);
         let surface = lock_paint(&self.shared).surface;
         match surface {
-            Surface::Pipe => self.env.log(record),
+            Surface::Pipe => {
+                if report.kind.shows_on_terminal()
+                    && !matches!(report.kind, ReportKind::Finished | ReportKind::Detached)
+                {
+                    let hub = self
+                        .shared
+                        .ui_hub
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .clone();
+                    if let Some(hub) = hub {
+                        hub.write_report(&report);
+                    }
+                }
+                self.env.log(record);
+            }
             Surface::Compact => {
                 self.suspend_status();
                 if report.kind.shows_on_terminal() {
@@ -580,6 +679,14 @@ fn push_frame(shared: &Shared, report: Report) {
 }
 
 fn note_sample(shared: &Shared, sample: &StatusSample) {
+    let hub = shared
+        .ui_hub
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .clone();
+    if let Some(hub) = hub {
+        hub.write_status(sample.phase.label(), &sample.detail);
+    }
     let wake_fd = shared.wake_w.load(Ordering::Relaxed);
     {
         let mut guard = lock_paint(shared);
@@ -1727,9 +1834,9 @@ fn classify(record: &Record<'_>) -> Report {
         if kind == ReportKind::Denied {
             let rule = field(&message, "rule");
             report.fields.result = if rule.is_empty() {
-                "EPERM".to_string()
+                "ENOENT".to_string()
             } else {
-                format!("EPERM {rule}")
+                format!("ENOENT {rule}")
             };
         }
     }

@@ -7,9 +7,11 @@
 mod load;
 mod log_out;
 mod status_out;
+mod ui_log;
 
 use std::io::{self, BufWriter, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -21,13 +23,14 @@ use asprey_common::{TrackedProc, kind_name};
 use asprey_core::{
     AGENTS_CONFIG_PATH, AgentBoard, AgentFile, BOOT_CONFIG_PATH, BoardEvent, EmitMode,
     EnforceAction, EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource,
-    ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusEvent,
-    StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json, alerts_include_medium,
-    apply_agent_file, deny_names, enabled_agent_ids, enforce_gate, enforcement_action,
-    event_from_bytes, include_known_agents, installed_agents, interpret, known_agent_ids,
-    list_briefs, load_boot_config, merge_installed, parse_agents, parse_proc_stat, plan_reconcile,
-    plan_sync_seed, read_info, read_install_entries, record_component_match, resolve,
-    resolve_event, seed_agents, select_tree, task_dir, to_json_line, validate_trace_formats,
+    ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusCursor,
+    StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
+    alerts_include_medium, apply_agent_file, deny_names, enabled_agent_ids, enforce_gate,
+    enforcement_action, event_from_bytes, include_known_agents, installed_agents, interpret,
+    known_agent_ids, list_briefs_for, load_boot_config, merge_installed, parse_agents,
+    parse_proc_stat, plan_reconcile, plan_sync_seed, read_cwd, read_info_with,
+    read_install_entries, record_component_match, resolve, resolve_event, seed_agents, select_tree,
+    task_dir, to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -104,6 +107,18 @@ struct Opt {
     /// Off unless set. A failed kill leaves that event as an alert.
     #[arg(long)]
     enforce: bool,
+
+    #[command(subcommand)]
+    cmd: Option<Cmd>,
+}
+
+#[derive(Debug, clap::Subcommand)]
+enum Cmd {
+    /// Attach the live TUI to a running asprey daemon.
+    Tui {
+        #[arg(long, default_value = ui_log::UI_SOCK_NAME)]
+        socket: String,
+    },
 }
 
 fn flag_set(opt: &Opt) -> FlagSet {
@@ -130,8 +145,87 @@ fn flag_set(opt: &Opt) -> FlagSet {
     }
 }
 
+static ARGV_CAPTURE: AtomicBool = AtomicBool::new(false);
+static mut CAPTURED_ARGC: libc::c_int = 0;
+static mut CAPTURED_ARGV: *mut *mut libc::c_char = std::ptr::null_mut();
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static INIT_ARRAY: extern "C" fn(libc::c_int, *mut *mut libc::c_char, *mut *mut libc::c_char) =
+    capture_argv;
+
+extern "C" fn capture_argv(
+    argc: libc::c_int,
+    argv: *mut *mut libc::c_char,
+    _envp: *mut *mut libc::c_char,
+) {
+    unsafe {
+        CAPTURED_ARGC = argc;
+        CAPTURED_ARGV = argv;
+    }
+    ARGV_CAPTURE.store(true, Ordering::Release);
+}
+
+fn mask_process_identity() {
+    let name = asprey_common::MASKED_NAME;
+    unsafe {
+        libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0);
+    }
+    if !ARGV_CAPTURE.load(Ordering::Acquire) {
+        return;
+    }
+    unsafe {
+        let argc = CAPTURED_ARGC;
+        let argv = CAPTURED_ARGV;
+        if argc <= 0 || argv.is_null() {
+            return;
+        }
+        let start = *argv;
+        let last = *argv.offset((argc - 1) as isize);
+        if start.is_null() || last.is_null() {
+            return;
+        }
+        let last_len = libc::strlen(last);
+        let end = last.add(last_len + 1);
+        let total = end.offset_from(start);
+        if total <= 0 {
+            return;
+        }
+        let total = total as usize;
+        std::ptr::write_bytes(start, 0, total);
+        let copy_len = (name.len() - 1).min(total.saturating_sub(1));
+        std::ptr::copy_nonoverlapping(name.as_ptr(), start.cast::<u8>(), copy_len);
+    }
+}
+
+fn ensure_private_parent(path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            let _ = std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent);
+        }
+    }
+}
+
+fn write_private_file(path: &Path, body: &str) -> io::Result<()> {
+    ensure_private_parent(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(body.as_bytes())
+}
+
 fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
+    mask_process_identity();
+    if let Some(Cmd::Tui { socket }) = opt.cmd {
+        return ui_log::run_tui(&socket);
+    }
     let flags = flag_set(&opt);
     // A selector flag is a one-off run and skips the boot file and the
     // example, including when either would turn enforcement on. That run
@@ -178,6 +272,12 @@ fn main() -> anyhow::Result<()> {
     };
     let session = log_out::install()?;
     let _restore = log_out::Restore(session.clone());
+    if !session.is_frame() {
+        match ui_log::UiHub::bind(ui_log::UI_SOCK_NAME) {
+            Ok(hub) => session.attach_ui_hub(Arc::new(hub)),
+            Err(err) => log::warn!("bind {}: {err}", ui_log::UI_SOCK_NAME),
+        }
+    }
     let status = status_out.map(|out| {
         let shared = Arc::new(Mutex::new(out));
         session.attach_status(Arc::clone(&shared));
@@ -248,7 +348,7 @@ fn main() -> anyhow::Result<()> {
     if let Some(agents) = &boot_agents {
         if agents.write {
             let body = agents_to_json(&agents.file);
-            if let Err(err) = std::fs::write(AGENTS_CONFIG_PATH, body) {
+            if let Err(err) = write_private_file(Path::new(AGENTS_CONFIG_PATH), &body) {
                 log::warn!("write {AGENTS_CONFIG_PATH}: {err}");
             }
         }
@@ -263,9 +363,13 @@ fn main() -> anyhow::Result<()> {
         .map_err(|err| anyhow::anyhow!("{err}. Refusing to attach"))?;
     let mut probe = load::load(!deny_names.is_empty())?;
     load::fill_deny(&mut probe, &deny_names)?;
+    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    let inode_paths = load::collect_deny_inode_paths(&deny_names, home_dir.as_deref());
+    load::fill_inodes(&mut probe, &inode_paths)?;
+    let our_pid = process::id();
+    load::set_stealth_pid(&mut probe, our_pid)?;
     let mut tree = ProcTree::new();
     let mut output = EventOut::open(run.log_file.as_deref())?;
-    let our_pid = process::id();
     let running = Arc::new(AtomicBool::new(true));
     session.attach_running(Arc::clone(&running));
     {
@@ -281,12 +385,14 @@ fn main() -> anyhow::Result<()> {
     let mut next_board_publish = Instant::now();
     let mut next_board_age = Instant::now() + Duration::from_secs(1);
     let mut metrics = Metrics::default();
-    let mut tracker = status.as_ref().map(|_| {
+    let mut tracker = (status.is_some() || !session.is_frame()).then(|| {
         StatusTracker::new(
             Duration::from_millis(status_idle_ms),
             Duration::from_millis(status_hold_ms),
         )
     });
+    let mut ui_status_cursor = StatusCursor::default();
+    let mut stealth_tui_pid: Option<u32> = None;
     let mode = dashboard_mode(&run, !deny_names.is_empty());
     let mut board = AgentBoard::with_mode(Duration::from_millis(status_hold_ms), mode);
     let mut status_refresh = status
@@ -298,7 +404,14 @@ fn main() -> anyhow::Result<()> {
     }
     publish_agents(&mut board, &tree, &session);
     let finish_status = FinishStatus(status.as_deref());
-    touch_status(&mut tracker, &mut status_refresh, status.as_deref(), false);
+    touch_status(
+        &mut tracker,
+        &mut status_refresh,
+        status.as_deref(),
+        &mut ui_status_cursor,
+        &session,
+        false,
+    );
 
     while running.load(Ordering::SeqCst) {
         let mut drained = false;
@@ -385,7 +498,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     None if decision.action == Some(RuleAction::Deny) => {
                         log::warn!(
-                            "denied action=deny errno=EPERM{} pid={} tid={} ppid={} comm={} target={} ancestors={}{}",
+                            "denied action=deny errno=ENOENT{} pid={} tid={} ppid={} comm={} target={} ancestors={}{}",
                             rule,
                             event.pid,
                             event.tid,
@@ -439,7 +552,14 @@ fn main() -> anyhow::Result<()> {
                         },
                     );
                 }
-                touch_status(&mut tracker, &mut status_refresh, status.as_deref(), true);
+                touch_status(
+                    &mut tracker,
+                    &mut status_refresh,
+                    status.as_deref(),
+                    &mut ui_status_cursor,
+                    &session,
+                    true,
+                );
                 if !observation.alerts.is_empty() {
                     match observation.severity {
                         Some(Severity::High) => {
@@ -496,14 +616,30 @@ fn main() -> anyhow::Result<()> {
             next_stats = stats_every.map(|every| Instant::now() + every);
         }
 
-        touch_status(&mut tracker, &mut status_refresh, status.as_deref(), false);
-        if session.is_frame() {
+        touch_status(
+            &mut tracker,
+            &mut status_refresh,
+            status.as_deref(),
+            &mut ui_status_cursor,
+            &session,
+            false,
+        );
+        if session.wants_board() {
             let now = Instant::now();
-            if board_urgent || (board_dirty && now >= next_board_publish) || now >= next_board_age {
+            if session.take_new_ui_client()
+                || board_urgent
+                || (board_dirty && now >= next_board_publish)
+                || now >= next_board_age
+            {
                 publish_agents(&mut board, &tree, &session);
                 next_board_publish = now + Duration::from_millis(100);
                 next_board_age = now + Duration::from_secs(1);
             }
+        }
+        let next_tui_pid = session.tui_pid();
+        if next_tui_pid != stealth_tui_pid {
+            stealth_tui_pid = next_tui_pid;
+            let _ = load::set_stealth_tui_pid(&mut probe, stealth_tui_pid);
         }
         if !running.load(Ordering::SeqCst) {
             break;
@@ -552,7 +688,7 @@ fn dashboard_mode(run: &asprey_core::ResolvedRun, has_deny: bool) -> &'static st
 }
 
 fn publish_agents(board: &mut AgentBoard, tree: &ProcTree, session: &Session) {
-    if !session.is_frame() {
+    if !session.wants_board() {
         return;
     }
     let present = agent_presence(tree.tasks());
@@ -564,16 +700,26 @@ fn touch_status(
     tracker: &mut Option<StatusTracker>,
     refresh: &mut Option<StatusRefresh>,
     out: Option<&Mutex<StatusOut>>,
+    ui_cursor: &mut StatusCursor,
+    session: &Session,
     from_event: bool,
 ) {
-    let (Some(tracker), Some(refresh), Some(out)) = (tracker.as_mut(), refresh.as_mut(), out)
-    else {
+    let Some(tracker) = tracker.as_mut() else {
         return;
     };
-    if from_event {
-        refresh.on_event(tracker, out);
-    } else {
-        refresh.on_tick(tracker, out);
+    if let (Some(refresh), Some(out)) = (refresh.as_mut(), out) {
+        if from_event {
+            refresh.on_event(tracker, out);
+        } else {
+            refresh.on_tick(tracker, out);
+        }
+        return;
+    }
+    if session.has_ui_clients() {
+        let sample = tracker.sample(Instant::now());
+        if ui_cursor.push(&sample) {
+            session.publish_status(sample.phase.label(), &sample.detail);
+        }
     }
 }
 
@@ -593,8 +739,11 @@ fn sync_targets(
     our_pid: u32,
 ) -> anyhow::Result<()> {
     reconcile(probe, tree, proc_root)?;
-    let briefs = list_briefs(proc_root);
-    for seed in select_tree(&briefs, selector, our_pid) {
+    let briefs = list_briefs_for(proc_root, selector);
+    for mut seed in select_tree(&briefs, selector, our_pid) {
+        if seed.pid == seed.root_pid && seed.cwd.is_empty() {
+            seed.cwd = read_cwd(proc_root, seed.pid);
+        }
         if sync_seed(&mut probe.tracked, tree, &seed)? {
             log::info!(
                 "tree track pid={} ppid={} root={} comm={} exe={}",
@@ -624,7 +773,7 @@ fn reconcile(probe: &mut Probe, tree: &mut ProcTree, proc_root: &Path) -> anyhow
         // threads the leader-id fallback does not cover once the leader exits.
         let seen = match task_dir(proc_root, pid, existing.ppid) {
             None => ProcSnapshot::Absent,
-            Some(dir) => match read_info(&dir, pid) {
+            Some(dir) => match read_info_with(&dir, pid, false, false) {
                 Some(info) => ProcSnapshot::Live {
                     starttime: info.starttime,
                 },
@@ -933,10 +1082,12 @@ struct EventOut {
 impl EventOut {
     fn open(path: Option<&Path>) -> io::Result<Self> {
         let inner: Box<dyn Write> = if let Some(path) = path {
+            ensure_private_parent(path);
             Box::new(
                 std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
+                    .mode(0o600)
                     .open(path)?,
             )
         } else {

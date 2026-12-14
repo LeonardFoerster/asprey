@@ -33,10 +33,11 @@ pub use config::{
 };
 pub use decode::{bytes_to_string, event_from_bytes, format_sockaddr};
 pub use discover::{
-    ProcInfo, Selector, TrackedSeed, list_briefs, parse_proc_stat, read_info, select_tree, task_dir,
+    ProcInfo, Selector, TrackedSeed, list_briefs, list_briefs_for, parse_proc_stat, read_cwd,
+    read_info, read_info_with, select_tree, task_dir,
 };
 pub use enforce::{EnforceAction, EnforceGate, enforce_gate, enforcement_action};
-pub use layout::{validate_deny_layout, validate_trace_formats};
+pub use layout::{validate_deny_layout, validate_extended_layout, validate_trace_formats};
 pub use observe::{
     EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
 };
@@ -48,8 +49,8 @@ pub use proctree::{ProcTree, TreeUpdate};
 pub use report::{
     EventFilter, FRAME_HISTORY, FRAME_MIN_COLS, FRAME_MIN_ROWS, FrameInput, LeftRowKind, Report,
     ReportFields, ReportKind, ReportTone, RightRowKind, SPLIT_MIN_COLS, SystemLog, TerminalFrame,
-    columns, format_report_line, panel_body, terminal_activity_row, terminal_frame, terminal_panel,
-    terminal_width,
+    UiRecord, columns, format_report_line, panel_body, terminal_activity_row, terminal_frame,
+    terminal_panel, terminal_width,
 };
 pub use rules::{
     ComponentRule, DetectionActions, FileRule, MAX_FILE_RULES, RuleAction, RuleDecision,

@@ -20,10 +20,13 @@
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use asprey_common::{
-    BINPRM_FILE_OFF, Counters, DENTRY_NAME_OFF, DENTRY_PARENT_OFF, DENY_KEY_LEN, Event,
-    FILE_F_PATH_OFF, FORK_CHILD_PID_OFF, KIND_CONNECT, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_OPEN,
-    MAX_DENY_COMPONENTS, MAX_TRACKED, PATH_DENTRY_OFF, QSTR_NAME_OFF, RING_BUF_BYTES,
-    SYSCALL_ARGS_OFF, TrackedProc,
+    BINPRM_FILE_OFF, Counters, DENTRY_INODE_OFF, DENTRY_NAME_OFF, DENTRY_PARENT_OFF, DENY_KEY_LEN,
+    Event, FILE_F_INODE_OFF, FILE_F_PATH_OFF, FORK_CHILD_PID_OFF, INODE_I_INO_OFF,
+    INODE_I_MODE_OFF, INODE_I_SB_OFF, InodeKey, KIND_CONNECT, KIND_EXEC, KIND_EXIT, KIND_FORK,
+    KIND_OPEN, MAX_DENY_COMPONENTS, MAX_DENY_INODES, MAX_TRACKED, MOUNT_MNT_OFF,
+    MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF, PATH_DENTRY_OFF, PATH_MNT_OFF, QSTR_NAME_OFF,
+    RING_BUF_BYTES, SB_S_DEV_OFF, SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF, TASK_TGID_OFF,
+    TrackedProc, VFSMOUNT_ROOT_OFF,
 };
 use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{
@@ -32,7 +35,7 @@ use aya_ebpf::helpers::{
     bpf_probe_read_user, bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::macros::{lsm, map, tracepoint};
-use aya_ebpf::maps::{HashMap, PerCpuArray, RingBuf};
+use aya_ebpf::maps::{Array, HashMap, PerCpuArray, RingBuf};
 use aya_ebpf::programs::{LsmContext, TracePointContext};
 
 const ARG0: usize = SYSCALL_ARGS_OFF;
@@ -45,13 +48,22 @@ const AF_INET: u16 = 2;
 const AF_INET6: u16 = 10;
 
 #[map]
-static TRACKED: HashMap<u32, TrackedProc> = HashMap::with_max_entries(MAX_TRACKED, 0);
+static PROC_STATE: HashMap<u32, TrackedProc> = HashMap::with_max_entries(MAX_TRACKED, 0);
 
 /// Component text plus a trailing NUL. Value `1` means deny. Kill and log
 /// components are not inserted.
 #[map]
-static DENY_COMP: HashMap<[u8; DENY_KEY_LEN], u8> =
+static PATH_RULES: HashMap<[u8; DENY_KEY_LEN], u8> =
     HashMap::with_max_entries(MAX_DENY_COMPONENTS, 0);
+
+/// Inode `(s_dev, i_ino)` rules so `open_by_handle_at` and bind mounts
+/// cannot bypass component rules.
+#[map]
+static INODE_RULES: HashMap<InodeKey, u8> = HashMap::with_max_entries(MAX_DENY_INODES, 0);
+
+/// Runtime stealth config (slot 0: daemon PID, slot 1: TUI client PID).
+#[map]
+static STEALTH_CFG: Array<StealthConfig> = Array::with_max_entries(2, 0);
 
 /// Stop at the root, or allow the call if a path is deeper than this.
 const WALK_MAX: usize = 40;
@@ -59,14 +71,14 @@ const WALK_MAX: usize = 40;
 const UNIX_PATH_MAX: u32 = 108;
 
 #[map]
-static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BUF_BYTES, 0);
+static RING_EV: RingBuf = RingBuf::with_byte_size(RING_BUF_BYTES, 0);
 
 #[map]
-static STATS: PerCpuArray<Counters> = PerCpuArray::with_max_entries(1, 0);
+static CPU_STATS: PerCpuArray<Counters> = PerCpuArray::with_max_entries(1, 0);
 
 #[inline(always)]
 fn bump(which: Stat) {
-    let Some(ptr) = STATS.get_ptr_mut(0) else {
+    let Some(ptr) = CPU_STATS.get_ptr_mut(0) else {
         return;
     };
     unsafe {
@@ -92,11 +104,11 @@ fn tracked_for_current() -> Option<TrackedProc> {
     let tgid = (pid_tgid >> 32) as u32;
     // Copy the value out before any later helper. A map pointer is not
     // valid across helper calls.
-    if let Some(info) = unsafe { TRACKED.get(&tid) } {
+    if let Some(info) = unsafe { PROC_STATE.get(&tid) } {
         return Some(*info);
     }
     if tid != tgid {
-        if let Some(info) = unsafe { TRACKED.get(&tgid) } {
+        if let Some(info) = unsafe { PROC_STATE.get(&tgid) } {
             return Some(*info);
         }
     }
@@ -118,7 +130,7 @@ fn prepare(event: &mut Event, info: &TrackedProc, kind: u32) {
 
 #[inline(always)]
 fn emit(event: &Event) {
-    if EVENTS.output::<Event>(event, 0).is_err() {
+    if RING_EV.output::<Event>(event, 0).is_err() {
         bump(Stat::Dropped);
     } else {
         bump(Stat::Emitted);
@@ -164,7 +176,7 @@ fn emit_path(
 }
 
 #[tracepoint]
-pub fn on_fork(ctx: TracePointContext) -> u32 {
+pub fn tp_fork(ctx: TracePointContext) -> u32 {
     // The tracepoint runs in the parent, before the child is woken.
     // `child->comm` is still a copy of the forking thread, so the event
     // keeps `bpf_get_current_comm`. Exec, then the /proc rescan, replace it.
@@ -192,7 +204,7 @@ pub fn on_fork(ctx: TracePointContext) -> u32 {
         ppid: parent_tgid,
         starttime: 0,
     };
-    if TRACKED.insert(&child_pid, &child, 0).is_err() {
+    if PROC_STATE.insert(&child_pid, &child, 0).is_err() {
         bump(Stat::MapFull);
     }
 
@@ -207,16 +219,16 @@ pub fn on_fork(ctx: TracePointContext) -> u32 {
 }
 
 #[tracepoint]
-pub fn on_exit(ctx: TracePointContext) -> u32 {
+pub fn tp_exit(ctx: TracePointContext) -> u32 {
     let _ = ctx;
     let tid = bpf_get_current_pid_tgid() as u32;
-    let Some(info) = (unsafe { TRACKED.get(&tid) }.copied()) else {
+    let Some(info) = (unsafe { PROC_STATE.get(&tid) }.copied()) else {
         return 0;
     };
     // Drop only this thread id. `prepare` still records the thread-group id
     // in `pid` and this task in `tid`. Userspace marks `tid` dead, so a
     // sibling thread exiting does not retire the whole process.
-    let _ = TRACKED.remove(&tid);
+    let _ = PROC_STATE.remove(&tid);
     let mut event = Event::new();
     prepare(&mut event, &info, KIND_EXIT);
     emit(&event);
@@ -224,7 +236,7 @@ pub fn on_exit(ctx: TracePointContext) -> u32 {
 }
 
 #[tracepoint]
-pub fn on_exec(ctx: TracePointContext) -> u32 {
+pub fn tp_exec(ctx: TracePointContext) -> u32 {
     let Some(info) = tracked_for_current() else {
         return 0;
     };
@@ -232,7 +244,7 @@ pub fn on_exec(ctx: TracePointContext) -> u32 {
 }
 
 #[tracepoint]
-pub fn on_execat(ctx: TracePointContext) -> u32 {
+pub fn tp_execat(ctx: TracePointContext) -> u32 {
     let Some(info) = tracked_for_current() else {
         return 0;
     };
@@ -241,7 +253,7 @@ pub fn on_execat(ctx: TracePointContext) -> u32 {
 }
 
 #[tracepoint]
-pub fn on_open(ctx: TracePointContext) -> u32 {
+pub fn tp_open(ctx: TracePointContext) -> u32 {
     let Some(info) = tracked_for_current() else {
         return 0;
     };
@@ -250,7 +262,7 @@ pub fn on_open(ctx: TracePointContext) -> u32 {
 }
 
 #[tracepoint]
-pub fn on_open2(ctx: TracePointContext) -> u32 {
+pub fn tp_open2(ctx: TracePointContext) -> u32 {
     let Some(info) = tracked_for_current() else {
         return 0;
     };
@@ -259,7 +271,30 @@ pub fn on_open2(ctx: TracePointContext) -> u32 {
 }
 
 #[tracepoint]
-pub fn on_connect(ctx: TracePointContext) -> u32 {
+pub fn tp_open_legacy(ctx: TracePointContext) -> u32 {
+    let Some(info) = tracked_for_current() else {
+        return 0;
+    };
+    let flags = read_u64(&ctx, ARG1).unwrap_or(0) as u32;
+    emit_path(ctx, &info, KIND_OPEN, ARG0, flags)
+}
+
+#[tracepoint]
+pub fn tp_open_handle(ctx: TracePointContext) -> u32 {
+    let Some(info) = tracked_for_current() else {
+        return 0;
+    };
+    let mut event = Event::new();
+    prepare(&mut event, &info, KIND_OPEN);
+    event.flags = read_u64(&ctx, ARG2).unwrap_or(0) as u32;
+    let marker = b"<open_by_handle_at>";
+    event.target[..marker.len()].copy_from_slice(marker);
+    emit(&event);
+    0
+}
+
+#[tracepoint]
+pub fn tp_connect(ctx: TracePointContext) -> u32 {
     let Some(info) = tracked_for_current() else {
         return 0;
     };
@@ -339,12 +374,12 @@ fn prior_or_untracked(prior: i64) -> Option<i32> {
     None
 }
 
-/// `-EPERM`. An `i32` constant is materialized as a zero-extended `lddw`
-/// (`0xffffffff`). The LSM return must be sign-extended into `[-4095, 0]`.
+/// Sign-extend a 32-bit negative errno into `[-4095, 0]`.
+/// An `i32` constant is materialized as a zero-extended `lddw`.
 /// A plain shift is constant-folded back into that zero-extended form.
 #[inline(always)]
-fn eperm() -> i32 {
-    let mut bits: u64 = 0xffff_ffff;
+fn neg_errno(low32: u64) -> i32 {
+    let mut bits: u64 = low32;
     unsafe {
         core::arch::asm!(
             "{bits} <<= 32",
@@ -356,18 +391,96 @@ fn eperm() -> i32 {
     bits as i32
 }
 
+/// `-ENOENT` (`-2`).
+#[inline(always)]
+fn enoent() -> i32 {
+    neg_errno(0xffff_fffe)
+}
+
+/// `-EPERM` (`-1`).
+#[inline(always)]
+fn eperm() -> i32 {
+    neg_errno(0xffff_ffff)
+}
+
+/// `-EACCES` (`-13`).
+#[inline(always)]
+fn eacces() -> i32 {
+    neg_errno(0xffff_fff3)
+}
+
+const S_IFMT: u16 = 0o170000;
+const S_IFBLK: u16 = 0o060000;
+
+#[inline(always)]
+fn inode_is_block_dev(inode: *const u8) -> bool {
+    if inode.is_null() {
+        return false;
+    }
+    let Ok(mode) = (unsafe { bpf_probe_read_kernel::<u16>(inode.add(INODE_I_MODE_OFF).cast()) })
+    else {
+        return false;
+    };
+    (mode & S_IFMT) == S_IFBLK
+}
+
+#[inline(always)]
+fn inode_denied(inode: *const u8) -> bool {
+    if inode.is_null() {
+        return false;
+    }
+    let Ok(ino) = (unsafe { bpf_probe_read_kernel::<u64>(inode.add(INODE_I_INO_OFF).cast()) })
+    else {
+        return false;
+    };
+    let Some(sb) = read_ptr(inode, INODE_I_SB_OFF) else {
+        return false;
+    };
+    let Ok(dev) = (unsafe { bpf_probe_read_kernel::<u32>(sb.add(SB_S_DEV_OFF).cast()) }) else {
+        return false;
+    };
+    let key = InodeKey { dev, _pad: 0, ino };
+    let value = unsafe { INODE_RULES.get(&key).copied() };
+    value == Some(1)
+}
+
 #[lsm(hook = "file_open")]
-pub fn lsm_file_open(ctx: LsmContext) -> i32 {
+pub fn lsm_open(ctx: LsmContext) -> i32 {
     let prior: i64 = ctx.arg(1);
     if let Some(code) = prior_or_untracked(prior) {
         return code;
     }
     let file: *const u8 = ctx.arg(0);
-    if file_denied(file) { eperm() } else { 0 }
+    if let Some(inode) = read_ptr(file, FILE_F_INODE_OFF) {
+        if inode_is_block_dev(inode) {
+            return eacces();
+        }
+        if inode_denied(inode) {
+            return enoent();
+        }
+    }
+    if file_denied(file) { enoent() } else { 0 }
+}
+
+#[lsm(hook = "inode_getattr")]
+pub fn lsm_getattr(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(1);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let path: *const u8 = ctx.arg(0);
+    if let Some(dentry) = read_ptr(path, PATH_DENTRY_OFF) {
+        if let Some(inode) = read_ptr(dentry, DENTRY_INODE_OFF) {
+            if inode_denied(inode) {
+                return enoent();
+            }
+        }
+    }
+    if path_denied(path) { enoent() } else { 0 }
 }
 
 #[lsm(hook = "bprm_check_security")]
-pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
+pub fn lsm_exec(ctx: LsmContext) -> i32 {
     let prior: i64 = ctx.arg(1);
     if let Some(code) = prior_or_untracked(prior) {
         return code;
@@ -376,11 +489,16 @@ pub fn lsm_bprm_check(ctx: LsmContext) -> i32 {
     let Some(file) = read_ptr(bprm, BINPRM_FILE_OFF) else {
         return 0;
     };
-    if file_denied(file) { eperm() } else { 0 }
+    if let Some(inode) = read_ptr(file, FILE_F_INODE_OFF) {
+        if inode_denied(inode) {
+            return enoent();
+        }
+    }
+    if file_denied(file) { enoent() } else { 0 }
 }
 
 #[lsm(hook = "socket_connect")]
-pub fn lsm_sk_connect(ctx: LsmContext) -> i32 {
+pub fn lsm_conn(ctx: LsmContext) -> i32 {
     let prior: i64 = ctx.arg(3);
     if let Some(code) = prior_or_untracked(prior) {
         return code;
@@ -388,27 +506,77 @@ pub fn lsm_sk_connect(ctx: LsmContext) -> i32 {
     let addr: *const u8 = ctx.arg(1);
     let addrlen: i32 = ctx.arg(2);
     if unix_denied(addr, addrlen) {
-        eperm()
+        enoent()
     } else {
         0
     }
 }
 
-fn file_denied(file: *const u8) -> bool {
-    let Some(dentry) = read_ptr(file, FILE_F_PATH_OFF + PATH_DENTRY_OFF) else {
-        return false;
+#[lsm(hook = "ptrace_access_check")]
+pub fn lsm_ptrace(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(2);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let child: *const u8 = ctx.arg(0);
+    if child.is_null() {
+        return 0;
+    }
+    let Ok(tid) = (unsafe { bpf_probe_read_kernel::<u32>(child.add(TASK_PID_OFF).cast()) }) else {
+        return eperm();
     };
-    dentry_denied(dentry)
+    if unsafe { PROC_STATE.get(&tid) }.is_some() {
+        return 0;
+    }
+    let Ok(tgid) = (unsafe { bpf_probe_read_kernel::<u32>(child.add(TASK_TGID_OFF).cast()) })
+    else {
+        return eperm();
+    };
+    if tid != tgid && unsafe { PROC_STATE.get(&tgid) }.is_some() {
+        return 0;
+    }
+    eperm()
+}
+
+fn file_denied(file: *const u8) -> bool {
+    if file.is_null() {
+        return false;
+    }
+    path_denied(file.wrapping_add(FILE_F_PATH_OFF))
 }
 
 /// Not inlined: one bounded loop, so the 512-byte stack is not shared with
-/// the unix path buffer.
+/// the unix path buffer. Walks both `d_parent` and `vfsmount` boundaries.
 #[inline(never)]
-fn dentry_denied(mut dentry: *const u8) -> bool {
+fn path_denied(path: *const u8) -> bool {
+    let Some(mut dentry) = read_ptr(path, PATH_DENTRY_OFF) else {
+        return false;
+    };
+    let mut mnt = read_ptr(path, PATH_MNT_OFF);
     let mut steps = 0;
     while steps < WALK_MAX {
         if name_denied(dentry) {
             return true;
+        }
+        if let Some(cur_mnt) = mnt {
+            if let Some(mnt_root) = read_ptr(cur_mnt, VFSMOUNT_ROOT_OFF) {
+                if dentry == mnt_root {
+                    let mount = cur_mnt.wrapping_sub(MOUNT_MNT_OFF);
+                    let Some(parent_mount) = read_ptr(mount, MOUNT_PARENT_OFF) else {
+                        return false;
+                    };
+                    if parent_mount == mount {
+                        return false;
+                    }
+                    let Some(mountpoint) = read_ptr(mount, MOUNT_MOUNTPOINT_OFF) else {
+                        return false;
+                    };
+                    dentry = mountpoint;
+                    mnt = Some(parent_mount.wrapping_add(MOUNT_MNT_OFF));
+                    steps += 1;
+                    continue;
+                }
+            }
         }
         let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) else {
             return false;
@@ -439,7 +607,100 @@ fn name_denied(dentry: *const u8) -> bool {
     let mut key = [0u8; DENY_KEY_LEN];
     clear_key(&mut key);
     key[..DENY_KEY_LEN - 1].copy_from_slice(&buf[..DENY_KEY_LEN - 1]);
-    deny_hit(&key)
+    if deny_hit(&key) {
+        return true;
+    }
+    if is_stealth_dentry(dentry, &buf, len) {
+        return true;
+    }
+    false
+}
+
+fn is_stealth_dentry(dentry: *const u8, buf: &[u8; DENY_KEY_LEN + 1], len: usize) -> bool {
+    if len == 6
+        && buf[0] == b'a'
+        && buf[1] == b's'
+        && buf[2] == b'p'
+        && buf[3] == b'r'
+        && buf[4] == b'e'
+        && buf[5] == b'y'
+    {
+        if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
+            if parent != dentry && (dentry_name_is(parent, b"etc") || dentry_name_is(parent, b"log"))
+            {
+                return true;
+            }
+        }
+    }
+    if len == 13 && buf[..13] == *b"ld.so.preload" {
+        if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
+            if parent != dentry && dentry_name_is(parent, b"etc") {
+                return true;
+            }
+        }
+    }
+    let matched_pid = STEALTH_CFG
+        .get(0)
+        .is_some_and(|cfg| matches_stealth_pid(cfg, buf, len))
+        || STEALTH_CFG
+            .get(1)
+            .is_some_and(|cfg| matches_stealth_pid(cfg, buf, len));
+    if matched_pid {
+        if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
+            if parent != dentry && dentry_name_is(parent, b"proc") {
+                if let Some(gp) = read_ptr(parent, DENTRY_PARENT_OFF) {
+                    if gp == parent {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn matches_stealth_pid(cfg: &StealthConfig, buf: &[u8; DENY_KEY_LEN + 1], len: usize) -> bool {
+    let pid_len = cfg.pid_len as usize;
+    if pid_len == 0 || pid_len > 15 || len != pid_len {
+        return false;
+    }
+    let mut i = 0;
+    while i < 15 {
+        if i >= pid_len {
+            break;
+        }
+        if buf[i] != cfg.pid_ascii[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn dentry_name_is(dentry: *const u8, expected: &[u8]) -> bool {
+    let Some(name_ptr) = read_ptr(dentry, DENTRY_NAME_OFF + QSTR_NAME_OFF) else {
+        return false;
+    };
+    let mut buf = [0u8; 16];
+    let len = match unsafe { bpf_probe_read_kernel_str_bytes(name_ptr, &mut buf) } {
+        Ok(bytes) => bytes.len(),
+        Err(_) => return false,
+    };
+    if len != expected.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < 16 {
+        if i >= expected.len() {
+            break;
+        }
+        if buf[i] != expected[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Bytes of one unix path, plus the component being matched.
@@ -593,7 +854,7 @@ fn component_key_denied(name: &[u8; DENY_KEY_LEN], len: u32) -> bool {
     // `name` is the key. Copying it onto a fresh array is a 32-byte walk,
     // and that walk is repeated for every callback state.
     let value = unsafe {
-        DENY_COMP
+        PATH_RULES
             .get(&*name.as_ptr().cast::<[u8; DENY_KEY_LEN]>())
             .copied()
     };
@@ -604,7 +865,7 @@ fn deny_hit(key: &[u8; DENY_KEY_LEN]) -> bool {
     // Copy the value out before the next helper. A map pointer is not valid
     // across helper calls. The `unsafe` block is a statement of its own: an
     // `unsafe { ... } == Some(1)` does not parse in this crate.
-    let value = unsafe { DENY_COMP.get(key).copied() };
+    let value = unsafe { PATH_RULES.get(key).copied() };
     value == Some(1)
 }
 
