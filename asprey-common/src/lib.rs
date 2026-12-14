@@ -9,6 +9,9 @@
 /// Task comm, including the trailing NUL. Matches `TASK_COMM_LEN`.
 pub const COMM_LEN: usize = 16;
 
+/// Masked process name (`comm` and `argv[0]`). 15 bytes + trailing NUL.
+pub const MASKED_NAME: &[u8; COMM_LEN] = b"systemd-service\0";
+
 /// Bytes of path or sockaddr copied into an event. Kept small so one event
 /// fits in the 512-byte eBPF stack together with a short scratch buffer.
 pub const TARGET_LEN: usize = 200;
@@ -53,12 +56,25 @@ pub const MAX_DENY_COMPONENTS: u32 = 64;
 /// Userspace compares vmlinux BTF to these constants and refuses to attach
 /// the LSM programs when they differ. `f_path` and `d_name` sit in anonymous
 /// unions on current kernels; the offsets are of those unions.
+pub const FILE_F_INODE_OFF: usize = 32;
 pub const FILE_F_PATH_OFF: usize = 64;
+pub const PATH_MNT_OFF: usize = 0;
 pub const PATH_DENTRY_OFF: usize = 8;
 pub const DENTRY_PARENT_OFF: usize = 24;
 pub const DENTRY_NAME_OFF: usize = 32;
+pub const DENTRY_INODE_OFF: usize = 48;
 pub const QSTR_NAME_OFF: usize = 8;
+pub const INODE_I_MODE_OFF: usize = 0;
+pub const INODE_I_SB_OFF: usize = 40;
+pub const INODE_I_INO_OFF: usize = 64;
+pub const SB_S_DEV_OFF: usize = 16;
 pub const BINPRM_FILE_OFF: usize = 88;
+pub const TASK_PID_OFF: usize = 2936;
+pub const TASK_TGID_OFF: usize = 2940;
+pub const MOUNT_PARENT_OFF: usize = 16;
+pub const MOUNT_MOUNTPOINT_OFF: usize = 24;
+pub const MOUNT_MNT_OFF: usize = 32;
+pub const VFSMOUNT_ROOT_OFF: usize = 0;
 
 pub const fn kind_name(kind: u32) -> &'static str {
     match kind {
@@ -135,6 +151,28 @@ pub struct Counters {
     pub map_full: u64,
 }
 
+/// Runtime stealth configuration shared with the eBPF `lsm_open` hook.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct StealthConfig {
+    /// Daemon PID formatted as NUL-terminated ASCII decimal.
+    pub pid_ascii: [u8; 16],
+    /// Length of `pid_ascii` excluding the trailing NUL (0 when unset).
+    pub pid_len: u8,
+    pub _pad: [u8; 7],
+}
+
+/// Inode identity key `(s_dev, i_ino)` for `INODE_RULES`.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct InodeKey {
+    pub dev: u32,
+    pub _pad: u32,
+    pub ino: u64,
+}
+
+pub const MAX_DENY_INODES: u32 = 1024;
+
 const _: () = assert!(core::mem::size_of::<Event>() == 256);
 const _: () = assert!(core::mem::align_of::<Event>() == 8);
 const _: () = assert!(core::mem::offset_of!(Event, comm) == 40);
@@ -142,7 +180,10 @@ const _: () = assert!(core::mem::offset_of!(Event, target) == 56);
 const _: () = assert!(core::mem::size_of::<TrackedProc>() == 16);
 const _: () = assert!(core::mem::align_of::<TrackedProc>() == 8);
 const _: () = assert!(core::mem::size_of::<Counters>() == 24);
+const _: () = assert!(core::mem::size_of::<StealthConfig>() == 24);
 const _: () = assert!(core::mem::size_of::<[u8; DENY_KEY_LEN]>() == 32);
+const _: () = assert!(core::mem::size_of::<InodeKey>() == 16);
+const _: () = assert!(core::mem::align_of::<InodeKey>() == 8);
 const _: () = assert!(MAX_DENY_COMPONENTS == 64);
 
 // Safety: these types are repr(C), contain only integers and byte arrays,
@@ -153,3 +194,7 @@ unsafe impl aya::Pod for Event {}
 unsafe impl aya::Pod for TrackedProc {}
 #[cfg(feature = "user")]
 unsafe impl aya::Pod for Counters {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for StealthConfig {}
+#[cfg(feature = "user")]
+unsafe impl aya::Pod for InodeKey {}

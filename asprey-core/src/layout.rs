@@ -4,8 +4,11 @@
 //! daemon refuses to attach.
 
 use asprey_common::{
-    BINPRM_FILE_OFF, DENTRY_NAME_OFF, DENTRY_PARENT_OFF, FILE_F_PATH_OFF, FORK_CHILD_PID_OFF,
-    FORK_CHILD_PID_SIZE, PATH_DENTRY_OFF, QSTR_NAME_OFF, SYSCALL_ARGS_OFF,
+    BINPRM_FILE_OFF, DENTRY_INODE_OFF, DENTRY_NAME_OFF, DENTRY_PARENT_OFF, FILE_F_INODE_OFF,
+    FILE_F_PATH_OFF, FORK_CHILD_PID_OFF, FORK_CHILD_PID_SIZE, INODE_I_INO_OFF, INODE_I_MODE_OFF,
+    INODE_I_SB_OFF, MOUNT_MNT_OFF, MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF, PATH_DENTRY_OFF,
+    PATH_MNT_OFF, QSTR_NAME_OFF, SB_S_DEV_OFF, SYSCALL_ARGS_OFF, TASK_PID_OFF, TASK_TGID_OFF,
+    VFSMOUNT_ROOT_OFF,
 };
 
 /// Width of one per-syscall argument. `on_open` reads slot 1 (`filename`) and slot 2 (`flags`).
@@ -165,6 +168,41 @@ pub fn validate_deny_layout(btf: &[u8]) -> Result<(), String> {
 
     let binprm = parsed.find_struct("linux_binprm")?;
     parsed.expect_field("linux_binprm", binprm, &["file"], BINPRM_FILE_OFF)?;
+    Ok(())
+}
+
+/// Validate extended kernel struct offsets used by block-device, inode,
+/// mount-aware path walking, and `ptrace` LSM hooks.
+pub fn validate_extended_layout(btf: &[u8]) -> Result<(), String> {
+    let parsed = parse_btf(btf)?;
+    let file = parsed.find_struct("file")?;
+    parsed.expect_field("file", file, &["f_inode"], FILE_F_INODE_OFF)?;
+    let f_path = parsed.expect_field("file", file, &["f_path", "__f_path"], FILE_F_PATH_OFF)?;
+    let path = parsed.resolve_modifiers(f_path.type_id)?;
+    parsed.expect_field("path", path, &["mnt"], PATH_MNT_OFF)?;
+
+    let dentry = parsed.find_struct("dentry")?;
+    parsed.expect_field("dentry", dentry, &["d_inode"], DENTRY_INODE_OFF)?;
+
+    let inode = parsed.find_struct("inode")?;
+    parsed.expect_field("inode", inode, &["i_mode"], INODE_I_MODE_OFF)?;
+    parsed.expect_field("inode", inode, &["i_sb"], INODE_I_SB_OFF)?;
+    parsed.expect_field("inode", inode, &["i_ino"], INODE_I_INO_OFF)?;
+
+    let sb = parsed.find_struct("super_block")?;
+    parsed.expect_field("super_block", sb, &["s_dev"], SB_S_DEV_OFF)?;
+
+    let task = parsed.find_struct("task_struct")?;
+    parsed.expect_field("task_struct", task, &["pid"], TASK_PID_OFF)?;
+    parsed.expect_field("task_struct", task, &["tgid"], TASK_TGID_OFF)?;
+
+    let mount = parsed.find_struct("mount")?;
+    parsed.expect_field("mount", mount, &["mnt_parent"], MOUNT_PARENT_OFF)?;
+    parsed.expect_field("mount", mount, &["mnt_mountpoint"], MOUNT_MOUNTPOINT_OFF)?;
+    parsed.expect_field("mount", mount, &["mnt"], MOUNT_MNT_OFF)?;
+
+    let vfsmount = parsed.find_struct("vfsmount")?;
+    parsed.expect_field("vfsmount", vfsmount, &["mnt_root"], VFSMOUNT_ROOT_OFF)?;
     Ok(())
 }
 
@@ -659,5 +697,12 @@ format:
     fn host_vmlinux_matches_deny_offsets() {
         let bytes = std::fs::read("/sys/kernel/btf/vmlinux").expect("vmlinux BTF");
         validate_deny_layout(&bytes).unwrap();
+    }
+
+    #[test]
+    #[ignore = "reads the host vmlinux and is not part of check.sh"]
+    fn host_vmlinux_matches_extended_offsets() {
+        let bytes = std::fs::read("/sys/kernel/btf/vmlinux").expect("vmlinux BTF");
+        validate_extended_layout(&bytes).unwrap();
     }
 }
