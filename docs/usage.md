@@ -49,6 +49,8 @@ actions:
   metadata_endpoint: log
   unusual_connect: log
 # Deny on this list is a name with no '/'. That name goes into DENY_COMP.
+# The hook matches it on any dentry in the walk, so a directory of that
+# name is denied, and so is a file opened inside it.
 # credentials, secrets.json, and .envrc stay alerts through the basename
 # class. .netrc is already a denied component and is stored once.
 files:

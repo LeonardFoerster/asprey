@@ -5,8 +5,9 @@ alerts_only: true
 enforce: true
 log_file: /var/log/asprey/events.json
 # One action per detection class. Mutually exclusive with `rules`.
-# Components are denied from policy.sensitive_components. Suffixes and
-# component paths kill. The basename class, the .env prefix, and the
+# Components are denied from policy.sensitive_components. A denied
+# component denies that directory and files opened inside it. Suffixes
+# and component paths kill. The basename class, the .env prefix, and the
 # medium classes stay alerts. Key filenames in `files` are denied.
 actions:
   sensitive_components: deny
@@ -18,6 +19,8 @@ actions:
   metadata_endpoint: log
   unusual_connect: log
 # Deny on this list is a name with no '/'. That name goes into DENY_COMP.
+# The hook matches it on any dentry in the walk, so a directory of that
+# name is denied, and so is a file opened inside it.
 # credentials, secrets.json, and .envrc stay alerts through the basename
 # class. .netrc is already a denied component and is stored once.
 files:
@@ -47,7 +50,8 @@ files:
     action: deny
 # Detection lists. Equal to Policy::builtin() until this file is edited.
 # This section replaces the compiled lists. It does not merge. An actions
-# run keeps sensitive_components, so a name added there is denied. A
+# run keeps sensitive_components, so a name added there is denied. That
+# denies the directory of that name and files opened inside it. A
 # basename stays an alert. A suffix or a component path is killed.
 policy:
   sensitive_components:
