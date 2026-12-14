@@ -52,6 +52,10 @@ impl Selector {
             && self.exe_prefixes.iter().all(|prefix| prefix.is_empty())
     }
 
+    pub fn needs_cgroup(&self) -> bool {
+        self.cgroups.iter().any(|fragment| !fragment.is_empty())
+    }
+
     pub fn matches(&self, proc: &ProcInfo) -> bool {
         if self.pids.contains(&proc.pid) {
             return true;
@@ -89,6 +93,16 @@ pub fn parse_proc_stat(stat: &str) -> Option<(u32, u64)> {
 }
 
 pub fn list_briefs(proc_root: &Path) -> Vec<ProcInfo> {
+    list_briefs_with(proc_root, true, true)
+}
+
+/// Scan `/proc`, reading `cgroup` only when `selector` filters by cgroup and
+/// skipping `cwd` (which is read lazily only for matched agent roots).
+pub fn list_briefs_for(proc_root: &Path, selector: &Selector) -> Vec<ProcInfo> {
+    list_briefs_with(proc_root, selector.needs_cgroup(), false)
+}
+
+fn list_briefs_with(proc_root: &Path, read_cgroup: bool, read_cwd: bool) -> Vec<ProcInfo> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
     };
@@ -107,7 +121,7 @@ pub fn list_briefs(proc_root: &Path) -> Vec<ProcInfo> {
         if pid == 0 {
             continue;
         }
-        if let Some(info) = read_info(&entry.path(), pid) {
+        if let Some(info) = read_info_with(&entry.path(), pid, read_cgroup, read_cwd) {
             out.push(info);
         }
     }
@@ -138,6 +152,15 @@ pub fn task_dir(proc_root: &Path, pid: u32, ppid: u32) -> Option<PathBuf> {
 }
 
 pub fn read_info(dir: &Path, pid: u32) -> Option<ProcInfo> {
+    read_info_with(dir, pid, true, true)
+}
+
+pub fn read_info_with(
+    dir: &Path,
+    pid: u32,
+    read_cgroup: bool,
+    read_cwd_flag: bool,
+) -> Option<ProcInfo> {
     let comm = fs::read_to_string(dir.join("comm")).ok()?;
     let stat = fs::read_to_string(dir.join("stat")).ok()?;
     let (ppid, starttime) = parse_proc_stat(&stat)?;
@@ -148,11 +171,16 @@ pub fn read_info(dir: &Path, pid: u32) -> Option<ProcInfo> {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_default();
-    let cgroup = fs::read_to_string(dir.join("cgroup")).unwrap_or_default();
-    let cwd = fs::read_link(dir.join("cwd"))
-        .ok()
-        .and_then(|path| path.to_str().map(str::to_string))
-        .unwrap_or_default();
+    let cgroup = if read_cgroup {
+        fs::read_to_string(dir.join("cgroup")).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let cwd = if read_cwd_flag {
+        read_cwd_at(&dir.join("cwd"))
+    } else {
+        String::new()
+    };
     Some(ProcInfo {
         pid,
         ppid,
@@ -162,6 +190,18 @@ pub fn read_info(dir: &Path, pid: u32) -> Option<ProcInfo> {
         cgroup,
         cwd,
     })
+}
+
+/// Read `/proc/<pid>/cwd` for a matched root process. Empty when missing or not UTF-8.
+pub fn read_cwd(proc_root: &Path, pid: u32) -> String {
+    read_cwd_at(&proc_root.join(pid.to_string()).join("cwd"))
+}
+
+fn read_cwd_at(path: &Path) -> String {
+    fs::read_link(path)
+        .ok()
+        .and_then(|target| target.to_str().map(str::to_string))
+        .unwrap_or_default()
 }
 
 /// Every listed task whose parent walk reaches a selector match.
@@ -326,6 +366,45 @@ mod tests {
         assert_eq!(task_dir(&root, 11, 10).unwrap(), thread);
         assert!(task_dir(&root, 11, 1).is_none());
         assert!(task_dir(&root, 99, 10).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn list_briefs_for_skips_cgroup_and_cwd_unless_needed() {
+        let root = std::env::temp_dir().join(format!("asprey-lazy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("42");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("comm"), "claude\n").unwrap();
+        fs::write(
+            dir.join("stat"),
+            "42 (claude) S 7 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 999 0\n",
+        )
+        .unwrap();
+        fs::write(dir.join("cgroup"), "0::/agent.slice\n").unwrap();
+        std::os::unix::fs::symlink("/home/a/work/app", dir.join("cwd")).unwrap();
+
+        let name_sel = Selector {
+            names: vec!["claude".to_string()],
+            ..Selector::default()
+        };
+        let briefs = list_briefs_for(&root, &name_sel);
+        assert_eq!(briefs.len(), 1);
+        assert!(briefs[0].cgroup.is_empty());
+        assert!(briefs[0].cwd.is_empty());
+
+        let cgroup_sel = Selector {
+            cgroups: vec!["agent.slice".to_string()],
+            ..Selector::default()
+        };
+        let briefs_cg = list_briefs_for(&root, &cgroup_sel);
+        assert_eq!(briefs_cg.len(), 1);
+        assert_eq!(briefs_cg[0].cgroup, "0::/agent.slice\n");
+        assert!(briefs_cg[0].cwd.is_empty());
+
+        assert_eq!(read_cwd(&root, 42), "/home/a/work/app");
+        assert!(read_cwd(&root, 999).is_empty());
+
         let _ = fs::remove_dir_all(&root);
     }
 }
