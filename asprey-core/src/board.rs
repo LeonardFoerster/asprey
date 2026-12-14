@@ -15,6 +15,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
 use asprey_common::{KIND_CONNECT, KIND_EXEC, KIND_OPEN};
 
 use crate::policy::Severity;
@@ -28,7 +30,7 @@ pub const MAX_FEED_EVENTS: usize = 128;
 pub const MAX_VERBOSE_EVENTS: usize = 256;
 
 /// Word on the second line of a card.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CardVerb {
     Quiet,
     Exec,
@@ -70,7 +72,7 @@ pub struct AgentPresence {
 }
 
 /// Known agent identity for logo glyph and brand color.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AgentBrand {
     Claude,
     Codex,
@@ -109,7 +111,7 @@ impl AgentBrand {
 }
 
 /// One card the frame can draw. `path` is the syscall string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCard {
     pub pid: u32,
     pub name: String,
@@ -129,7 +131,7 @@ pub struct AgentCard {
 }
 
 /// Classification for one entry in the live event stream.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FeedKind {
     Deny,
     Kill,
@@ -156,7 +158,7 @@ impl FeedKind {
 }
 
 /// One live event for the dashboard event stream.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedEvent {
     pub root_pid: u32,
     pub agent: String,
@@ -172,7 +174,7 @@ pub struct FeedEvent {
 }
 
 /// One recent alert, deny, or kill kept for the dashboard incidents strip.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Incident {
     pub root_pid: u32,
     pub agent: String,
@@ -185,7 +187,7 @@ pub struct Incident {
 }
 
 /// Session-wide counters and posture for the dashboard summary bar.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DashboardSummary {
     pub mode: String,
     pub agents: usize,
@@ -195,7 +197,7 @@ pub struct DashboardSummary {
 }
 
 /// Complete dashboard state sampled for one frame repaint.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardSnapshot {
     pub summary: DashboardSummary,
     pub cards: Vec<AgentCard>,
@@ -204,7 +206,7 @@ pub struct BoardSnapshot {
 }
 
 /// One hint word for a tracked agent. Display only.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Hint {
     #[default]
     Ordinary,
@@ -460,7 +462,7 @@ impl AgentBoard {
             if event.blocked {
                 let (verb, result) = if event.denied {
                     self.denies = self.denies.saturating_add(1);
-                    (CardVerb::Deny, "EPERM")
+                    (CardVerb::Deny, "ENOENT")
                 } else {
                     self.kills = self.kills.saturating_add(1);
                     (CardVerb::Block, "KILL")
@@ -1113,7 +1115,7 @@ mod tests {
         );
         assert_eq!(during[0].verb, CardVerb::Deny);
         assert_eq!(during[0].path, "/home/a/.ssh/config");
-        assert_eq!(during[0].result, "EPERM");
+        assert_eq!(during[0].result, "ENOENT");
         assert!(during[0].focused);
 
         let after = board.sample(
@@ -1157,7 +1159,7 @@ mod tests {
         );
         assert_eq!(cards[0].verb, CardVerb::Deny);
         assert_eq!(cards[0].path, "/home/a/.ssh/config");
-        assert_eq!(cards[0].result, "EPERM");
+        assert_eq!(cards[0].result, "ENOENT");
     }
 
     #[test]

@@ -18,7 +18,7 @@ pub const ALERT_METADATA_ENDPOINT: &str = "metadata_endpoint";
 pub const ALERT_UNEXPECTED_EXEC: &str = "unexpected_exec";
 pub const ALERT_UNUSUAL_CONNECT: &str = "unusual_connect";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Severity {
     High,
     Medium,

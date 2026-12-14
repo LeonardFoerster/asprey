@@ -6,7 +6,11 @@
 
 use std::collections::HashSet;
 
-use crate::board::{AgentBrand, AgentCard, CardVerb, DashboardSummary, FeedEvent, FeedKind, Hint};
+use serde::{Deserialize, Serialize};
+
+use crate::board::{
+    AgentBrand, AgentCard, BoardSnapshot, CardVerb, DashboardSummary, FeedEvent, FeedKind, Hint,
+};
 use crate::policy::Severity;
 
 /// A frame is drawn only when the terminal is at least this tall.
@@ -19,7 +23,7 @@ pub const SPLIT_MIN_COLS: usize = 92;
 pub const FRAME_HISTORY: usize = 64;
 
 /// Which operational record this is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportKind {
     Logging,
     Enforce,
@@ -101,7 +105,7 @@ impl ReportKind {
 }
 
 /// Green, gold, and rose. The painter maps these to hex.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReportTone {
     Green,
     Yellow,
@@ -119,7 +123,7 @@ impl ReportKind {
 }
 
 /// Label/value body under the newest field record.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportFields {
     pub process: String,
     pub path: String,
@@ -133,7 +137,7 @@ pub struct ReportFields {
 }
 
 /// One operational record. Strings are plain text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub kind: ReportKind,
     pub tone: ReportTone,
@@ -144,6 +148,15 @@ pub struct Report {
     /// Enforce stays one line (`off`, or the rule summary). Empty means the
     /// field body is used instead.
     pub compact: String,
+}
+
+/// One UI stream record written by the daemon and tailed by `asprey tui`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum UiRecord {
+    Board { snapshot: BoardSnapshot },
+    Report { report: Report },
+    Status { phase: String, detail: String },
 }
 
 impl Report {
@@ -775,7 +788,7 @@ fn format_block_event(
     let result = if event.result == "KILL" || (is_kill && event.result.is_empty()) {
         "SIGKILL"
     } else if event.result.is_empty() {
-        "EPERM"
+        "ENOENT"
     } else {
         event.result.as_str()
     };
@@ -1531,7 +1544,7 @@ mod tests {
             alive_children: 4,
             verb: CardVerb::Deny,
             path: "/home/a/work/test/ssh.txt".to_string(),
-            result: "EPERM".to_string(),
+            result: "ENOENT".to_string(),
             child_comm: "cat".to_string(),
             rule: "sensitive_path".to_string(),
             alerts: 2,
@@ -1572,7 +1585,7 @@ mod tests {
             severity: Some(Severity::High),
             rule: "sensitive_path".to_string(),
             path: "/home/a/work/test/ssh.txt".to_string(),
-            result: "EPERM".to_string(),
+            result: "ENOENT".to_string(),
             age_secs: 15,
         }
     }
@@ -1642,7 +1655,7 @@ mod tests {
         report.target = "/home/a/work/test/ssh.txt".to_string();
         report.fields.process = "agy".to_string();
         report.fields.path = "/home/a/work/test/ssh.txt".to_string();
-        report.fields.result = "EPERM".to_string();
+        report.fields.result = "ENOENT".to_string();
         report.fields.ids = "pid 1   tid 2   ppid 3".to_string();
         report
     }
@@ -1749,7 +1762,7 @@ mod tests {
         assert!(text.contains("ordinary"), "{text}");
         assert!(text.contains("[ DENY ]"), "{text}");
         assert!(text.contains("ssh.txt"), "{text}");
-        assert!(text.contains("EPERM"), "{text}");
+        assert!(text.contains("ENOENT"), "{text}");
         assert!(text.contains("attached to 2 agents"), "{text}");
         assert!(!text.contains("target="), "{text}");
         assert_plain(&text);
@@ -1981,7 +1994,7 @@ mod tests {
         let text = frame.lines.join("\n");
         assert!(text.contains("ENFORCE"), "{text}");
         assert!(text.contains("ssh.txt"), "{text}");
-        assert!(text.contains("EPERM"), "{text}");
+        assert!(text.contains("ENOENT"), "{text}");
 
         let quiet = terminal_frame(&FrameInput {
             columns: 80,
@@ -2194,5 +2207,36 @@ mod tests {
         assert!(detailed_text.contains("/usr/bin/git"), "{detailed_text}");
         assert!(detailed_text.contains("README.md"), "{detailed_text}");
         assert!(detailed.lines[detailed.footer_line].contains("d normal"));
+    }
+
+    #[test]
+    fn ui_record_round_trip() {
+        let board = UiRecord::Board {
+            snapshot: BoardSnapshot {
+                summary: DashboardSummary {
+                    mode: "enforce".to_string(),
+                    agents: 1,
+                    denies: 2,
+                    kills: 0,
+                    alerts: 1,
+                },
+                cards: vec![deny_card()],
+                incidents: vec![],
+                events: vec![],
+            },
+        };
+        let report = UiRecord::Report {
+            report: Report::new(ReportKind::Denied, "denied action=deny"),
+        };
+        let status = UiRecord::Status {
+            phase: "BLOCKED".to_string(),
+            detail: "blocked access to .ssh".to_string(),
+        };
+
+        for rec in [board, report, status] {
+            let line = serde_json::to_string(&rec).unwrap();
+            let decoded: UiRecord = serde_json::from_str(&line).unwrap();
+            assert_eq!(decoded, rec);
+        }
     }
 }
