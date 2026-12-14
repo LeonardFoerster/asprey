@@ -6,6 +6,8 @@
 
 **Asprey** is a Linux eBPF runtime monitor for AI coding agents. Written in Rust with [Aya](https://aya-rs.dev/), it tracks an agent and its full descendant process tree, logs process executions, file opens, and outbound network connections as structured JSON, and can deny or terminate sensitive accesses based on policy.
 
+Asprey is not an antivirus or EDR—it does not scan files, inspect code, or analyze payloads. It is a last-line syscall guardrail: if Asprey intercepts an action, something has already gone wrong upstream.
+
 > Prototype (`0.2.0`), Linux `x86_64`.
 
 ---
