@@ -1293,18 +1293,15 @@ fn paint_block_header(seg: &str, brand: AgentBrand, is_kill: bool, mode: ColorMo
     write_fg(&mut out, mode, RULE, 90);
     out.push('│');
     if let Some(pos) = inner.find(badge) {
-        // Subtle dark-red tint across the inner row.
         write_bg(&mut out, mode, BAD_BG, 41);
         write_fg(&mut out, mode, BAD, 31);
         out.push_str("\x1b[1m");
         out.push_str(&inner[..pos]);
-        // Solid inverted red pill for [ DENY ] / [ KILL ].
         write_bg(&mut out, mode, BAD, 41);
         write_fg(&mut out, mode, DARK_INK, 30);
         out.push_str("\x1b[1m");
         out.push_str(badge);
         out.push_str(RESET);
-        // Rest of line on subtle dark-red tint, with brand logo highlighted.
         let rest = &inner[pos + badge.len()..];
         write_bg(&mut out, mode, BAD_BG, 41);
         let glyph = brand.glyph();
@@ -1354,7 +1351,6 @@ fn paint_block_detail(seg: &str, mode: ColorMode) -> String {
         write_bg(&mut out, mode, BAD_BG, 41);
         let rest = &inner[after_bar..];
         if let Some(arrow) = rest.rfind('→') {
-            // Highlight rule + → EPERM/SIGKILL on the right.
             let rule_start = rest[..arrow].rfind("  ").map(|p| p + 2).unwrap_or(arrow);
             write_fg(&mut out, mode, TEXT, 37);
             out.push_str(&rest[..rule_start]);

@@ -638,7 +638,6 @@ impl AgentBoard {
             live_brands.insert(draft.card.pid, draft.card.brand);
             draft.card.name = name;
         }
-        // Detect newly closed agents (were live, now gone).
         let departed: Vec<(u32, String, AgentBrand, String)> = self
             .known_live
             .iter()
@@ -663,7 +662,6 @@ impl AgentBoard {
             });
         }
 
-        // Detect newly opened agents (live now, not previously known).
         for draft in &drafts {
             let pid = draft.card.pid;
             let name = draft.card.name.clone();

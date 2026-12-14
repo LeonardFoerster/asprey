@@ -19,16 +19,13 @@
     </linearGradient>
   </defs>
 
-  <!-- Outer badge -->
   <rect x="4" y="4" width="632" height="152" rx="18" fill="url(#bg-grad)" stroke="#1e293b" stroke-width="2"/>
 
-  <!-- Subtle background grid lines -->
   <g stroke="#1e293b" stroke-width="1" opacity="0.55">
     <line x1="160" y1="16" x2="160" y2="144"/>
     <line x1="20" y1="80" x2="140" y2="80"/>
   </g>
 
-  <!-- Hexagonal eBPF kernel shield -->
   <polygon
     points="80,20 132,48 132,112 80,140 28,112 28,48"
     fill="#0f172a"
@@ -44,26 +41,20 @@
     stroke-linejoin="round"
   />
 
-  <!-- Stylized Osprey / Raptor head & swept wings -->
-  <!-- Left & right swept wings -->
   <path d="M 44,64 L 74,78 L 56,96 L 48,84 Z" fill="url(#shield-grad)" opacity="0.85"/>
   <path d="M 116,64 L 86,78 L 104,96 L 112,84 Z" fill="url(#shield-grad)" opacity="0.85"/>
 
-  <!-- Central raptor crest & beak -->
   <path
     d="M 80,40 L 98,64 L 88,92 L 80,114 L 72,92 L 62,64 Z"
     fill="url(#wing-grad)"
   />
-  <!-- Sharp hooked beak / visor cut -->
   <path
     d="M 73,68 L 80,62 L 87,68 L 80,82 Z"
     fill="#0b1120"
   />
-  <!-- Watchful eye / telemetry core -->
   <circle cx="80" cy="69" r="3.5" fill="#22d3ee"/>
   <circle cx="80" cy="69" r="1.4" fill="#f8fafc"/>
 
-  <!-- Telemetry trace nodes on shield vertices -->
   <circle cx="80" cy="20" r="3" fill="#22d3ee"/>
   <circle cx="132" cy="48" r="2.5" fill="#10b981"/>
   <circle cx="132" cy="112" r="2.5" fill="#10b981"/>
@@ -71,7 +62,6 @@
   <circle cx="28" cy="112" r="2.5" fill="#0ea5e9"/>
   <circle cx="28" cy="48" r="2.5" fill="#0ea5e9"/>
 
-  <!-- Wordmark -->
   <text
     x="184"
     y="78"
@@ -82,10 +72,8 @@
     fill="#f8fafc"
   >ASPREY</text>
 
-  <!-- Accent divider -->
   <rect x="184" y="92" width="220" height="3" rx="1.5" fill="url(#accent-grad)"/>
 
-  <!-- Subtitle -->
   <text
     x="184"
     y="116"
@@ -96,7 +84,6 @@
     fill="#94a3b8"
   >eBPF LINUX RUNTIME MONITOR FOR AI AGENTS</text>
 
-  <!-- Status indicator pill -->
   <g transform="translate(504, 102)">
     <rect x="0" y="0" width="108" height="22" rx="11" fill="#0f172a" stroke="#1e293b" stroke-width="1.5"/>
     <circle cx="15" cy="11" r="4" fill="#10b981"/>

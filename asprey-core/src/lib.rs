@@ -156,7 +156,6 @@ mod tests {
 
     /// `blocked` is the caller's kill result. This test does not call `kill`.
     /// Flag run: no component rules, built-in lists, `enforce` on.
-    /// `blocked` is the caller's kill result. This test does not call `kill`.
     fn finish(event: &Event, observation: &mut Observation, blocked: bool) -> Pipeline {
         let action = flag_run_action(event, observation);
         let json = to_json_line(event, observation);
