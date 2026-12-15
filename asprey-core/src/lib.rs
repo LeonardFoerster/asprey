@@ -257,4 +257,9 @@ mod tests {
         assert_eq!(fork.action, None);
         assert_eq!(fork.phase, StatusPhase::Watching);
     }
+
+    #[test]
+    fn walk_cap_denies() {
+        assert!(asprey_common::WALK_EXHAUSTED_DENIES);
+    }
 }

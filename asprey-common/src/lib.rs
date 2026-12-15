@@ -19,6 +19,10 @@ pub const TARGET_LEN: usize = 200;
 /// Cap on tracked thread ids. One entry per task in the agent tree.
 pub const MAX_TRACKED: u32 = 16_384;
 
+/// `path_denied` returns deny when the dentry walk hits `WALK_MAX`.
+/// The probe copies this direction. Do not flip it to allow.
+pub const WALK_EXHAUSTED_DENIES: bool = true;
+
 /// Ring buffer capacity. Must be a multiple of the page size.
 pub const RING_BUF_BYTES: u32 = 256 * 1024;
 
