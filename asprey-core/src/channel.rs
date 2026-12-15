@@ -58,6 +58,42 @@ fn fchmod(file: &File, mode: u32, what: &Path) -> Result<(), String> {
         .map_err(|err: Error| format!("fchmod {}: {err}", what.display()))
 }
 
+pub fn format_denied_line(rule_suffix: &str, pid: u32, tid: u32, ppid: u32, comm: &str) -> String {
+    format!(
+        "denied action=deny errno=ENOENT{rule_suffix} pid={pid} tid={tid} ppid={ppid} comm={comm}"
+    )
+}
+
+pub fn format_enforced_line(pid: u32, tid: u32, ppid: u32, comm: &str) -> String {
+    format!("enforced action=kill signal=KILL pid={pid} tid={tid} ppid={ppid} comm={comm}")
+}
+
+pub fn format_enforced_fallback_line(
+    reason: &str,
+    pid: u32,
+    tid: u32,
+    ppid: u32,
+    comm: &str,
+) -> String {
+    format!(
+        "enforced fallback=alert-only reason={reason} pid={pid} tid={tid} ppid={ppid} comm={comm}"
+    )
+}
+
+pub fn format_detection_line(
+    severity: &str,
+    alerts: &str,
+    action: &str,
+    access: &str,
+    pid: u32,
+    ppid: u32,
+    comm: &str,
+) -> String {
+    format!(
+        "detection severity={severity} alerts={alerts} action={action} access={access} pid={pid} ppid={ppid} comm={comm}"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs::{self, OpenOptions};
@@ -132,5 +168,47 @@ mod tests {
         assert_eq!(mode_of(&path), 0o600);
         assert_eq!(mode_of(&root), 0o755);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn operator_lines_keep_class_pid_and_comm_and_omit_paths() {
+        use super::{
+            format_denied_line, format_detection_line, format_enforced_fallback_line,
+            format_enforced_line,
+        };
+
+        let denied = format_denied_line(" rule=sensitive_components", 11, 11, 10, "bash");
+        let killed = format_enforced_line(11, 11, 10, "bash");
+        let fallback =
+            format_enforced_fallback_line("refusing_to_signal_a_protected_pid", 11, 11, 10, "bash");
+        let detection =
+            format_detection_line("high", "sensitive_path", "open", "read", 11, 10, "bash");
+        let bare = format_denied_line("", 11, 11, 10, "bash");
+
+        assert_eq!(
+            denied,
+            "denied action=deny errno=ENOENT rule=sensitive_components pid=11 tid=11 ppid=10 comm=bash"
+        );
+        assert_eq!(
+            killed,
+            "enforced action=kill signal=KILL pid=11 tid=11 ppid=10 comm=bash"
+        );
+        assert_eq!(
+            fallback,
+            "enforced fallback=alert-only reason=refusing_to_signal_a_protected_pid pid=11 tid=11 ppid=10 comm=bash"
+        );
+        assert_eq!(
+            detection,
+            "detection severity=high alerts=sensitive_path action=open access=read pid=11 ppid=10 comm=bash"
+        );
+        assert_eq!(
+            bare,
+            "denied action=deny errno=ENOENT pid=11 tid=11 ppid=10 comm=bash"
+        );
+        for line in [&denied, &killed, &fallback, &detection, &bare] {
+            assert!(!line.contains("target="), "{line}");
+            assert!(!line.contains("ancestors="), "{line}");
+            assert!(!line.contains("cwd="), "{line}");
+        }
     }
 }

@@ -29,7 +29,10 @@ pub use board::{
     DashboardSummary, FeedEvent, FeedKind, Hint, Incident, MAX_FEED_EVENTS, MAX_INCIDENTS,
     MAX_VERBOSE_EVENTS, agent_presence,
 };
-pub use channel::open_private_event_log;
+pub use channel::{
+    format_denied_line, format_detection_line, format_enforced_fallback_line, format_enforced_line,
+    open_private_event_log,
+};
 pub use config::{
     BOOT_CONFIG_PATH, EXAMPLE_CONFIG, FileConfig, FlagSet, LoadedBoot, PolicySource, ResolvedRun,
     install_boot_file, load_boot_config, parse_config, resolve,
