@@ -30,7 +30,7 @@ pub use board::{
 };
 pub use config::{
     BOOT_CONFIG_PATH, EXAMPLE_CONFIG, FileConfig, FlagSet, LoadedBoot, PolicySource, ResolvedRun,
-    load_boot_config, parse_config, resolve,
+    install_boot_file, load_boot_config, parse_config, resolve,
 };
 pub use decode::{bytes_to_string, event_from_bytes, format_sockaddr};
 pub use discover::{

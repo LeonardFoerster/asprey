@@ -248,6 +248,49 @@ pub fn load_boot_config(read: std::io::Result<String>) -> Result<LoadedBoot, Str
     }
 }
 
+/// Parse `text`, then write `dest_dir/config.yml`.
+///
+/// A parse error writes nothing. The directory is `fchmod`ed to `0700` and
+/// the file fd to `0600`, including when those inodes already existed.
+/// `create` modes are not enough: umask and an existing inode keep the old
+/// mode.
+pub fn install_boot_file(text: &str, dest_dir: &std::path::Path) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
+    // `File::set_permissions` is `fchmod` on the open fd. This nightly has
+    // no `std::os::unix::fs::fchmod`. chmod-by-path would race and would
+    // not tighten an inode that already existed.
+    fn fchmod_mode(file: &std::fs::File, mode: u32, what: &std::path::Path) -> Result<(), String> {
+        file.set_permissions(std::fs::Permissions::from_mode(mode))
+            .map_err(|err| format!("fchmod {}: {err}", what.display()))
+    }
+
+    parse_config(text)?;
+    if !dest_dir.exists() {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(false)
+            .create(dest_dir)
+            .map_err(|err| format!("create {}: {err}", dest_dir.display()))?;
+    }
+    let dir = std::fs::File::open(dest_dir)
+        .map_err(|err| format!("open {}: {err}", dest_dir.display()))?;
+    fchmod_mode(&dir, 0o700, dest_dir)?;
+    let path = dest_dir.join("config.yml");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|err| format!("open {}: {err}", path.display()))?;
+    file.write_all(text.as_bytes())
+        .map_err(|err| format!("write {}: {err}", path.display()))?;
+    fchmod_mode(&file, 0o600, &path)?;
+    Ok(())
+}
+
 fn example_config() -> FileConfig {
     parse_config(EXAMPLE_CONFIG).expect("configs/example.yml")
 }
@@ -892,6 +935,39 @@ rules:
             Some(Path::new("/var/log/asprey/events.json"))
         );
         assert_eq!(run.policy, PolicySource::Inline(Policy::builtin()));
+    }
+
+    #[test]
+    fn install_boot_file_sets_modes_and_refuses_a_bad_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("asprey-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let dest = root.join("etc-asprey");
+        let bad = "auto: true\nextra: 1\n";
+        let err = install_boot_file(bad, &dest).unwrap_err();
+        assert!(err.contains("extra"), "{err}");
+        assert!(!dest.exists());
+
+        let text = "auto: true\n";
+        install_boot_file(text, &dest).unwrap();
+        let dir_mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        let file = dest.join("config.yml");
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+
+        // An existing looser inode is tightened. create's mode is not enough.
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        install_boot_file(text, &dest).unwrap();
+        let dir_mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
