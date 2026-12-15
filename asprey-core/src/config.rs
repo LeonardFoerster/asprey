@@ -14,6 +14,7 @@ use serde::de::{self, Deserializer};
 
 use asprey_common::{DENY_KEY_LEN, MAX_DENY_COMPONENTS};
 
+use crate::identity::sha256_hex;
 use crate::observe::EmitMode;
 use crate::policy::Policy;
 use crate::rules::{ComponentRule, DetectionActions, FileRule, MAX_FILE_RULES, RuleAction};
@@ -208,6 +209,8 @@ pub struct ResolvedRun {
 pub struct LoadedBoot {
     pub config: FileConfig,
     pub from_example: bool,
+    /// Lowercase hex SHA-256 of the text `parse_config` saw.
+    pub boot_sha256: String,
 }
 
 pub fn parse_config(text: &str) -> Result<FileConfig, String> {
@@ -224,15 +227,20 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
 /// example. Any other read error, and a file that does not parse, refuses.
 pub fn load_boot_config(read: std::io::Result<String>) -> Result<LoadedBoot, String> {
     match read {
-        Ok(text) => parse_config(&text)
-            .map(|config| LoadedBoot {
-                config,
-                from_example: false,
-            })
-            .map_err(|err| format!("parse {BOOT_CONFIG_PATH}: {err}. Refusing to attach")),
+        Ok(text) => {
+            let boot_sha256 = sha256_hex(text.as_bytes());
+            parse_config(&text)
+                .map(|config| LoadedBoot {
+                    config,
+                    from_example: false,
+                    boot_sha256,
+                })
+                .map_err(|err| format!("parse {BOOT_CONFIG_PATH}: {err}. Refusing to attach"))
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(LoadedBoot {
             config: example_config(),
             from_example: true,
+            boot_sha256: sha256_hex(EXAMPLE_CONFIG.as_bytes()),
         }),
         Err(err) => Err(format!(
             "read {BOOT_CONFIG_PATH}: {err}. Refusing to attach"
@@ -452,6 +460,7 @@ mod tests {
     use crate::enforce::{EnforceAction, enforcement_action};
     use crate::policy::ALERT_SENSITIVE_PATH;
     use crate::rules::{RuleAction, deny_names, resolve_action, resolve_event};
+    use crate::sha256_hex;
 
     fn shipped_text() -> String {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../configs/config.yml");
@@ -883,6 +892,19 @@ rules:
             Some(Path::new("/var/log/asprey/events.json"))
         );
         assert_eq!(run.policy, PolicySource::Inline(Policy::builtin()));
+    }
+
+    #[test]
+    fn boot_sha256_is_the_text_that_was_parsed() {
+        let text = "auto: true\n";
+        let loaded = load_boot_config(Ok(text.to_string())).unwrap();
+        assert_eq!(loaded.boot_sha256, sha256_hex(text.as_bytes()));
+        assert!(!loaded.from_example);
+
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "absent");
+        let loaded = load_boot_config(Err(missing)).unwrap();
+        assert!(loaded.from_example);
+        assert_eq!(loaded.boot_sha256, sha256_hex(EXAMPLE_CONFIG.as_bytes()));
     }
 
     #[test]
