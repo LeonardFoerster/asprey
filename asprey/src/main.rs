@@ -26,12 +26,13 @@ use asprey_core::{
     ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusCursor,
     StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
     alerts_include_medium, apply_agent_file, deny_names, enabled_agent_ids, enforce_gate,
-    enforcement_action, event_from_bytes, format_identity_line, gnu_build_id, include_known_agents,
-    install_boot_file, installed_agents, interpret, known_agent_ids, list_briefs_for,
-    load_boot_config, merge_installed, parse_agents, parse_proc_stat, plan_reconcile,
-    plan_sync_seed, read_cwd, read_info_with, read_install_entries, record_component_match,
-    resolve, resolve_event, seed_agents, select_tree, task_dir, to_json_line,
-    validate_trace_formats,
+    enforcement_action, event_from_bytes, format_denied_line, format_detection_line,
+    format_enforced_fallback_line, format_enforced_line, format_identity_line, gnu_build_id,
+    include_known_agents, install_boot_file, installed_agents, interpret, known_agent_ids,
+    list_briefs_for, load_boot_config, merge_installed, open_private_event_log, parse_agents,
+    parse_proc_stat, plan_reconcile, plan_sync_seed, read_cwd, read_info_with,
+    read_install_entries, record_component_match, resolve, resolve_event, seed_agents, select_tree,
+    task_dir, to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -377,6 +378,8 @@ fn main() -> anyhow::Result<()> {
     log_installed_agents();
 
     ensure_trace_layout()?;
+    // A mode error returns before load, so the probes never attach.
+    let mut output = EventOut::open(run.log_file.as_deref())?;
     let deny_names = deny_names(&policy, run.actions.as_ref(), &run.rules, &run.files)
         .map_err(|err| anyhow::anyhow!("{err}. Refusing to attach"))?;
     let mut probe = load::load(!deny_names.is_empty())?;
@@ -387,7 +390,6 @@ fn main() -> anyhow::Result<()> {
     let our_pid = process::id();
     load::set_stealth_pid(&mut probe, our_pid)?;
     let mut tree = ProcTree::new();
-    let mut output = EventOut::open(run.log_file.as_deref())?;
     let running = Arc::new(AtomicBool::new(true));
     session.attach_running(Arc::clone(&running));
     {
@@ -494,7 +496,6 @@ fn main() -> anyhow::Result<()> {
                 if decision.component_hit || decision.file_hit {
                     record_component_match(&mut observation);
                 }
-                let cwd = session_field(&tree, event.root_pid);
                 let rule = rule_field(&decision.rule);
                 let blocked = match enforcement_action(decision.action) {
                     Some(EnforceAction::Terminate) => {
@@ -502,27 +503,26 @@ fn main() -> anyhow::Result<()> {
                             Ok(()) => {
                                 metrics.enforced = metrics.enforced.wrapping_add(1);
                                 log::warn!(
-                                    "enforced action=kill signal=KILL pid={} tid={} ppid={} comm={} target={} ancestors={}{}",
-                                    event.pid,
-                                    event.tid,
-                                    event.ppid,
-                                    flat(&observation.comm),
-                                    flat(&observation.target),
-                                    flat(&observation.ancestors),
-                                    cwd
+                                    "{}",
+                                    format_enforced_line(
+                                        event.pid,
+                                        event.tid,
+                                        event.ppid,
+                                        &flat(&observation.comm),
+                                    )
                                 );
                                 true
                             }
                             Err(reason) => {
                                 log::warn!(
-                                    "enforced fallback=alert-only reason={} pid={} tid={} ppid={} comm={} target={} ancestors={}",
-                                    flat(&reason),
-                                    event.pid,
-                                    event.tid,
-                                    event.ppid,
-                                    flat(&observation.comm),
-                                    flat(&observation.target),
-                                    flat(&observation.ancestors)
+                                    "{}",
+                                    format_enforced_fallback_line(
+                                        &flat(&reason),
+                                        event.pid,
+                                        event.tid,
+                                        event.ppid,
+                                        &flat(&observation.comm),
+                                    )
                                 );
                                 false
                             }
@@ -530,15 +530,14 @@ fn main() -> anyhow::Result<()> {
                     }
                     None if decision.action == Some(RuleAction::Deny) => {
                         log::warn!(
-                            "denied action=deny errno=ENOENT{} pid={} tid={} ppid={} comm={} target={} ancestors={}{}",
-                            rule,
-                            event.pid,
-                            event.tid,
-                            event.ppid,
-                            flat(&observation.comm),
-                            flat(&observation.target),
-                            flat(&observation.ancestors),
-                            cwd
+                            "{}",
+                            format_denied_line(
+                                &rule,
+                                event.pid,
+                                event.tid,
+                                event.ppid,
+                                &flat(&observation.comm),
+                            )
                         );
                         true
                     }
@@ -603,17 +602,16 @@ fn main() -> anyhow::Result<()> {
                         None => {}
                     }
                     log::warn!(
-                        "detection severity={} alerts={} action={} access={} pid={} ppid={} comm={} target={} ancestors={}{}",
-                        observation.severity.map(Severity::as_str).unwrap_or("none"),
-                        observation.alerts.join(","),
-                        kind_name(event.kind),
-                        observation.access,
-                        event.pid,
-                        event.ppid,
-                        flat(&observation.comm),
-                        flat(&observation.target),
-                        flat(&observation.ancestors),
-                        cwd
+                        "{}",
+                        format_detection_line(
+                            observation.severity.map(Severity::as_str).unwrap_or("none"),
+                            &observation.alerts.join(","),
+                            kind_name(event.kind),
+                            observation.access,
+                            event.pid,
+                            event.ppid,
+                            &flat(&observation.comm),
+                        )
                     );
                 }
                 if observation.emit {
@@ -1046,15 +1044,6 @@ fn rule_field(rule: &str) -> String {
     }
 }
 
-fn session_field(tree: &ProcTree, root_pid: u32) -> String {
-    let cwd = tree.session_cwd(root_pid);
-    if cwd.is_empty() {
-        String::new()
-    } else {
-        format!(" cwd={}", flat(cwd))
-    }
-}
-
 fn flat(text: &str) -> String {
     text.chars()
         .map(|ch| if ch.is_whitespace() { '_' } else { ch })
@@ -1114,14 +1103,8 @@ struct EventOut {
 impl EventOut {
     fn open(path: Option<&Path>) -> io::Result<Self> {
         let inner: Box<dyn Write> = if let Some(path) = path {
-            ensure_private_parent(path);
-            Box::new(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(path)?,
-            )
+            let file = open_private_event_log(path).map_err(io::Error::other)?;
+            Box::new(file)
         } else {
             Box::new(io::stdout())
         };
