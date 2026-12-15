@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Install /etc/systemd/system/asprey.service pointing to /usr/bin/asprey,
 # then reload systemd and enable + start asprey.service.
+# This script does not copy configs/config.yml. The path that installs the
+# binary, the unit, and the boot file is ./scripts/install.sh.
 #   ./scripts/systemd_service.sh
 set -euo pipefail
 
