@@ -4,6 +4,7 @@
 
 mod agents;
 mod board;
+mod channel;
 mod config;
 mod decode;
 mod discover;
@@ -28,6 +29,7 @@ pub use board::{
     DashboardSummary, FeedEvent, FeedKind, Hint, Incident, MAX_FEED_EVENTS, MAX_INCIDENTS,
     MAX_VERBOSE_EVENTS, agent_presence,
 };
+pub use channel::open_private_event_log;
 pub use config::{
     BOOT_CONFIG_PATH, EXAMPLE_CONFIG, FileConfig, FlagSet, LoadedBoot, PolicySource, ResolvedRun,
     install_boot_file, load_boot_config, parse_config, resolve,
