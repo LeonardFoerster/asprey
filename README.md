@@ -56,7 +56,7 @@ sudo ./target/release/asprey --pid <agent-pid> --log-file /tmp/asprey.json --sta
 
 `sudo ./scripts/smoke.sh` is a live observation check after that build. Ctrl-C (`SIGINT`) prints the counters and detaches. `SIGTERM` does not run that log. The kernel still drops the probes when the process exits.
 
-With no selector flag, Asprey reads `/etc/asprey/config.yml`, or the compiled [`configs/example.yml`](configs/example.yml) when that file is missing. A `--pid`, `--name`, `--cgroup`, or `--auto` on the command line ignores both files. A service unit is in [`packaging/asprey.service`](packaging/asprey.service). Install steps are in [docs/usage.md](docs/usage.md).
+With no selector flag, Asprey reads `/etc/asprey/config.yml`, or the compiled [`configs/example.yml`](configs/example.yml) when that file is missing. A `--pid`, `--name`, `--cgroup`, or `--auto` on the command line ignores both files. A service unit is in [`packaging/asprey.service`](packaging/asprey.service). `sudo ./scripts/install.sh` builds the release daemon, places `configs/config.yml` at `/etc/asprey/config.yml`, installs `/usr/bin/asprey` and the unit, and restarts the service. The field list for the identity line that journal prints before `attached` is in [docs/usage.md](docs/usage.md).
 
 ## What a run records
 

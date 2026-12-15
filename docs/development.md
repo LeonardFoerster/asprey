@@ -24,7 +24,7 @@ cargo build --release -p asprey
 
 The binary is `target/release/asprey`.
 
-`cargo build --release -p asprey` runs `asprey/build.rs`, which calls `aya_build::build_ebpf`. On a little-endian host that compiles `asprey-ebpf` for `bpfel-unknown-none` and the daemon embeds `$OUT_DIR/asprey`. The nested build uses nightly and `-Z build-std=core`, which is why `rust-src` has to be installed. `asprey-ebpf` is omitted from `default-members`, so a plain workspace build does not try to build it as a host binary. Do not `cargo run -p asprey-ebpf`. That package is a `no_std` BPF program, and its binary is also named `asprey`.
+`cargo build --release -p asprey` runs `asprey/build.rs`, which embeds `git describe --tags --always --dirty` as `ASPREY_GIT_DESCRIBE` before it calls `aya_build::build_ebpf`. A failed or empty describe embeds `unknown` and does not fail the build. On a little-endian host the same build compiles `asprey-ebpf` for `bpfel-unknown-none` and the daemon embeds `$OUT_DIR/asprey`. The nested build uses nightly and `-Z build-std=core`, which is why `rust-src` has to be installed. `asprey-ebpf` is omitted from `default-members`, so a plain workspace build does not try to build it as a host binary. Do not `cargo run -p asprey-ebpf`. That package is a `no_std` BPF program, and its binary is also named `asprey`.
 
 `AYA_BUILD_SKIP=1` (or `true`) tells aya-build to skip that compile. The daemon still expects the object at `$OUT_DIR/asprey`, so a skipped build does not produce a runnable binary on its own.
 
@@ -38,7 +38,7 @@ Workspace dependency pins are in the root `Cargo.toml`: `aya` 0.14.0, `aya-build
 ./scripts/check.sh
 ```
 
-`./scripts/check.sh` is the fast check. It does not load eBPF, does not attach the LSM programs, and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which resolved action would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/example.yml` compiled in, `configs/config.yml` parsed by `parse_config`, the shipped `actions` map, the shipped key-filename `files` denies, the shipped `policy:` section equals `Policy::builtin()`, a missing file uses the example, a selector flag ignores a file that sets `enforce` and `actions`, and a bad rule path refuses to parse), the `actions` map (eight classes, `deny` on components, basenames, and a slash-free `files` entry, mutual exclusion with `rules`, stricter class, deny names), the stricter-action function (`resolve_action`, `resolve_event`), the deny-layout BTF check, the agent board (quiet card, exec line, deny hold, alert does not replace a deny, same-name pid, pid reuse, hint word), and the terminal frame strings (one plain operations-log record, a Watching row that contains `attached`, agent cards with process, path, and pid, an empty panel, stable banner width, no ANSI). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
+`./scripts/check.sh` is the fast check. It does not load eBPF, does not attach the LSM programs, and does not need root. It runs `cargo fmt -p asprey-core -p asprey-common -- --check`, then `cargo clippy -p asprey-core -p asprey-common -- -D warnings`, then `cargo test -p asprey-core`. After the tests it requires the line `ExecStart=/usr/bin/asprey` in `packaging/asprey.service` and runs `systemd-analyze verify` on a temporary copy whose `ExecStart` is `/bin/true`. It does not need `/usr/bin/asprey` to exist. Tests live next to the code under `#[cfg(test)]`. They cover policy matching (including `policies/default.json` against `Policy::builtin()`), which resolved action would terminate, the kill gate (protected pid, daemon pid, exit, reuse, unstamped starttime), ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat parsing, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the status tracker (idle, watching, alert hold, blocked hold, home shortening), one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (keep, stamp, remove, and seed replace, including a seed starttime of 0), and the boot file (`configs/example.yml` compiled in, `configs/config.yml` parsed by `parse_config`, the shipped `actions` map, the shipped key-filename `files` denies, the shipped `policy:` section equals `Policy::builtin()`, a missing file uses the example, a selector flag ignores a file that sets `enforce` and `actions`, a bad rule path refuses to parse, the SHA-256 of the parsed text, the example hash when the file is missing, and `install_boot_file` at directory `0700` and file `0600`, with a bad YAML writing nothing), the identity line (`sha256_hex`, `gnu_build_id`, `format_identity_line`), the `actions` map (eight classes, `deny` on components, basenames, and a slash-free `files` entry, mutual exclusion with `rules`, stricter class, deny names), the stricter-action function (`resolve_action`, `resolve_event`), the deny-layout BTF check, the agent board (quiet card, exec line, deny hold, alert does not replace a deny, same-name pid, pid reuse, hint word), and the terminal frame strings (one plain operations-log record, a Watching row that contains `attached`, agent cards with process, path, and pid, an empty panel, stable banner width, no ANSI). There are no tests in `asprey` or `asprey-ebpf`. `scripts/smoke.sh` does not pass `--enforce`. The live steps for a kill are in [usage.md](usage.md).
 
 The live check needs the release binary and root:
 
@@ -73,14 +73,15 @@ Cargo.toml                 workspace
 rust-toolchain.toml
 policies/default.json      mirror of Policy::builtin(); not read unless --policy points here
 configs/example.yml        compiled default; used when /etc/asprey/config.yml is missing
-configs/config.yml         same run as the example; copied to /etc/asprey/config.yml
-packaging/asprey.service   systemd system unit; ExecStart has no flags
+configs/config.yml         same run as the example; install.sh copies it to /etc/asprey/config.yml
+packaging/asprey.service   systemd system unit; ExecStart=/usr/bin/asprey, no flags
+scripts/install.sh         build, install-boot, /usr/bin/asprey, the unit, then restart
 scripts/smoke.sh           root functional check and open() timing
 asprey/src/main.rs         CLI, /proc sync, ring loop, stderr lines, status flags
 asprey/src/log_out.rs      wide-terminal frame, palette, sheen thread
 asprey/src/status_out.rs   /dev/tty status row; latest sample for the frame
 asprey/src/load.rs         embedded object, PROBES, TRACKED / STATS / EVENTS
-asprey/build.rs            aya_build::build_ebpf
+asprey/build.rs            ASPREY_GIT_DESCRIBE, then aya_build::build_ebpf
 asprey-common/src/lib.rs   Event, TrackedProc, Counters, offsets, kind numbers
 asprey-ebpf/src/main.rs    tracepoint bodies and the three deny LSM hooks
 asprey-ebpf/build.rs       bpf-linker must be on PATH
@@ -95,7 +96,8 @@ asprey-core/src/agents.rs   built-in agent catalog for `--auto` and the installe
 asprey-core/src/track.rs   keep, stamp, and remove plans for TRACKED
 asprey-core/src/decode.rs  sockaddr formatting
 asprey-core/src/layout.rs  tracefs offset check and the deny-hook BTF offsets
-asprey-core/src/config.rs  boot file, `rules`, `actions`, example fallback, flag override (`parse_config`, `load_boot_config`, `resolve`)
+asprey-core/src/config.rs  boot file, `rules`, `actions`, example fallback, flag override, `install_boot_file` (`parse_config`, `load_boot_config`, `resolve`)
+asprey-core/src/identity.rs SHA-256, the GNU build-id note, and the identity line
 asprey-core/src/status.rs  status source (sample) and the line text
 asprey-core/src/board.rs   agent cards for the wide frame (`AgentBoard`, `agent_presence`)
 asprey-core/src/report.rs  plain terminal frame, panels, and the operations-log line

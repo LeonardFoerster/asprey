@@ -181,18 +181,23 @@ The shipped file sets `actions` and omits `rules`. Omitted `rules` and omitted `
 
 An explicit flag overrides that one setting from the file. Bool flags can only force a value on. `--discover-ms` and the other timers override the file only when you pass them. Omitted timers keep 1000, 5000, 200, 2000, and 5000, then the same floors as a flag-only run. If both `alerts_only` and `all_events` are set, alerts-only wins.
 
-`packaging/asprey.service` is a root system service. `ExecStart` is `/usr/local/bin/asprey` with no flags. `LogsDirectory=asprey` creates `/var/log/asprey` before start. Enabling the service is a separate step. The unit starts a daemon that reads the boot file, denies the nine components and the key filenames in `files`, and kills on a suffix or a component path:
+`packaging/asprey.service` is a root system service. `ExecStart` is `/usr/bin/asprey` with no flags. `LogsDirectory=asprey` creates `/var/log/asprey` before start. One command builds the release binary, places the boot file, installs `/usr/bin/asprey` and the unit, and restarts the service. The unit starts a daemon that reads the boot file, denies the nine components and the key filenames in `files`, and kills on a suffix or a component path:
 
 ```bash
-sudo install -d /etc/asprey /usr/local/bin
-sudo install -m 0644 configs/config.yml /etc/asprey/config.yml
-sudo install -m 0755 target/release/asprey /usr/local/bin/asprey
-sudo install -m 0644 packaging/asprey.service /etc/systemd/system/asprey.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now asprey
+sudo ./scripts/install.sh
 ```
 
-`systemctl status asprey` and `journalctl -u asprey` should show `enforce=on` and `auto agents=` followed by the enabled ids in `/etc/asprey/agents.json`, in file order. A missing file is seeded from catalog binaries found on `PATH` and `$HOME/.local/bin`.
+The script parses `configs/config.yml` before it writes. A file that does not parse is left unwritten, and the script exits before it replaces `/usr/bin/asprey` and before `systemctl restart`. `/etc/asprey` is mode `0700`. `/etc/asprey/config.yml` is mode `0600`, set with `fchmod` on the open descriptor, including when that inode already existed.
+
+Edit `/etc/asprey` from an untracked shell. A tracked process receives `ENOENT` from the stealth hook on that directory.
+
+`systemctl status asprey` and `journalctl -u asprey` should show `enforce=on` and `auto agents=` followed by the enabled ids in `/etc/asprey/agents.json`, in file order. A missing file is seeded from catalog binaries found on `PATH` and `$HOME/.local/bin`. After a restart the journal has one identity line immediately before `attached; watching for agent activity`:
+
+```
+identity build_id=<40 hex digits or unknown> git=<describe> boot_sha256=<64 hex digits or none> path_rules=<n> inode_rules=<n>
+```
+
+That line is stderr only. It is not a JSON field, and it does not include a path. `build_id` is the GNU build id of `/proc/self/exe`. A binary with no such note logs `build_id=unknown` and still attaches. `git` is `git describe --tags --always --dirty`, embedded at build time, with whitespace turned into `_`. A describe that fails embeds `unknown`. `boot_sha256` is the SHA-256 of the boot text that was parsed. A selector-flag run did not parse a file and logs `boot_sha256=none`. A missing `/etc/asprey/config.yml` hashes the compiled example. `path_rules` and `inode_rules` count successful inserts into the deny maps.
 
 ## Examples
 
@@ -596,10 +601,11 @@ Startup also logs, at info:
 policy components=… basenames=… exec_names=… metadata_addrs=… unusual_ports=… emit_mode=default
 status tty idle_ms=2000 hold_ms=5000 refresh_ms=200
 enforce=off
+identity build_id=… git=… boot_sha256=… path_rules=… inode_rules=…
 attached; watching for agent activity
 ```
 
-`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `on` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key, and those lines come before `attached`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A `deny` logs `denied action=deny errno=EPERM` at warn, before the `detection` line, and does not increment `events_enforced`. A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged. Each boot-file rule logs `rule path=… action=…` after the `enforce` line and before the tracefs check. On a boot-file run the policy line's `components` count is 0, because that list was cleared and the rules are the component source.
+`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `on` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key. Those lines come before the identity line, and the identity line comes immediately before `attached`. The identity fields are in the service section above. The line is stderr only and is not a JSON field. A selector-flag run logs `boot_sha256=none`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A `deny` logs `denied action=deny errno=EPERM` at warn, before the `detection` line, and does not increment `events_enforced`. A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged. Each boot-file rule logs `rule path=… action=…` after the `enforce` line and before the tracefs check. On a boot-file run the policy line's `components` count is 0, because that list was cleared and the rules are the component source.
 
 ### Counters
 

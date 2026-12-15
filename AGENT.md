@@ -37,7 +37,7 @@ Open work is [TODO.md](TODO.md). One session takes one open card. Parked items a
 ```
 asprey-ebpf     tracepoints. Miss path: tid lookup, else tgid lookup, return.
 asprey-common   repr(C) Event (256 bytes), TrackedProc, Counters. no_std.
-asprey-core     policy, component rules, tree, /proc, track plans, decode, tracefs and deny-layout checks, status source, enforce gate, boot file. No aya.
+asprey-core     policy, component rules, tree, /proc, track plans, decode, tracefs and deny-layout checks, status source, enforce gate, boot file, identity line. No aya.
 asprey          daemon: CLI, load, ring loop, JSON, stderr, optional tty, optional SIGKILL.
 policies/default.json   mirror of Policy::builtin(). Not opened unless --policy points at it.
 scripts/smoke.sh        root observation check. Does not pass --enforce.
@@ -78,7 +78,8 @@ asprey       →  asprey-common, asprey-core, aya, libc, clap
 | Tracefs offset check and the deny-hook BTF offsets | `asprey-core/src/layout.rs` |
 | Whether a resolved action becomes a kill | `asprey-core/src/enforce.rs` |
 | Component rules, the class map, and the stricter action | `asprey-core/src/rules.rs` (`resolve_action`, `resolve_decision`, `resolve_event`) |
-| Boot file parse and flag override | `asprey-core/src/config.rs` (`parse_config`, `load_boot_config`, `resolve`). The daemon reads `/etc/asprey/config.yml` when that file exists. A missing file uses the compiled `configs/example.yml`. `rules` and `actions` are carried only when that file was read. `actions` replaces `rules`. |
+| Boot file parse, flag override, and placing the file | `asprey-core/src/config.rs` (`parse_config`, `load_boot_config`, `resolve`, `install_boot_file`). The daemon reads `/etc/asprey/config.yml` when that file exists. A missing file uses the compiled `configs/example.yml`. `LoadedBoot.boot_sha256` is the SHA-256 of the text that was parsed. A missing file hashes the compiled example. `rules` and `actions` are carried only when that file was read. `actions` replaces `rules`. `install_boot_file` parses first, creates the destination directory at `0700` when it is missing, and `fchmod`s the directory and `config.yml` (`0600`) on the open descriptors. A bad file writes nothing. |
+| Attach identity line | `asprey-core/src/identity.rs` (`sha256_hex`, `gnu_build_id`, `format_identity_line`). The daemon logs that stderr line immediately before `attached`. It is not JSON. |
 
 A new `asprey-core` module is `src/<name>.rs`, a private `mod` in `lib.rs`, and a `pub use` of what the daemon should call. Keep `aya` out of that crate.
 
@@ -132,7 +133,7 @@ Startup order in `asprey/src/main.rs`:
 5. Call `load`. It raises `RLIMIT_MEMLOCK` to infinity first. Failure of that call is a debug log and does not stop startup. It then loads the object and attaches every tracepoint. When a deny name will be inserted, it also requires `bpf` in `/sys/kernel/security/lsm`, checks the dentry offsets in vmlinux BTF, and attaches `lsm_file_open`, `lsm_bprm_check`, and `lsm_sk_connect`. A run with no `deny` name does not load those programs. A failure returns before the daemon stays attached and does not fall back from `deny` to `kill`. Earlier links from this process are dropped with the object. `DENY_COMP` is filled from those names after load and before the `/proc` scan. On a `rules` run the names are the `deny` components. On an `actions` run they are the component names and basenames whose class is `deny`. A slash-free `files` deny is added on either run. A name already present is stored once.
 6. Open the JSON writer (`log_file` from the boot file, or `--log-file`, otherwise stdout). This is after attach. If the open fails, the probes drop with the process and `detaching` is not logged.
 7. Install the `ctrlc` handler. SIGINT only.
-8. Scan `/proc`, fill `TRACKED`, and log `tree track` for each new key. Then log `attached; watching for agent activity`. If the tree is empty, log `no process matched the selector yet; rescanning` after that line and before the first status paint.
+8. Scan `/proc`, fill `TRACKED`, and log `tree track` for each new key. Then log one stderr identity line, `identity build_id=… git=… boot_sha256=… path_rules=… inode_rules=…`, and then `attached; watching for agent activity`. The identity line is not JSON. `build_id` is the GNU note in `/proc/self/exe`, or `unknown` when that note is missing; a missing note still attaches. `git` is the embedded `git describe` string with whitespace turned into `_`. `boot_sha256` is the SHA-256 of the boot text that was parsed, or `none` on a selector-flag run that did not parse a file. A missing boot file hashes the compiled example. `path_rules` and `inode_rules` are the counts of successful deny-map inserts. If the tree is empty, log `no process matched the selector yet; rescanning` after `attached` and before the first status paint.
 9. Drain the ring until the flag clears or the log pipe breaks.
 10. On a clean return, end the status row, restore stdin `termios` and the primary screen when the frame was up (the UI thread is joined before that restore, then `finished` is printed), print counters, log `detaching`, and drop the links.
 
@@ -263,7 +264,7 @@ Fast check. No root, no eBPF load:
 ./scripts/check.sh
 ```
 
-That script runs these three commands, in this order:
+That script runs these three commands, in this order, then checks the unit file:
 
 ```bash
 cargo fmt -p asprey-core -p asprey-common -- --check
@@ -271,7 +272,9 @@ cargo clippy -p asprey-core -p asprey-common -- -D warnings
 cargo test -p asprey-core
 ```
 
-Tests live in the same file under `#[cfg(test)]`. They cover policy (including `policies/default.json` against `Policy::builtin()`), which resolved action would terminate, the kill gate, component rules and `resolve_action`, ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the deny-layout BTF check, the known-agent catalog (`--auto`) and the installed-path report, the status tracker, one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (`plan_reconcile`, `plan_sync_seed`), and the boot file (`parse_config`, `load_boot_config`, `resolve`, including that a missing file uses the example, the shipped `actions` map, the shipped key-filename `files` denies, the shipped `policy:` section equals `Policy::builtin()`, and a selector flag ignores a file that sets `enforce` and `actions`), the `actions` map (eight classes, `deny` on components, basenames, and a slash-free `files` entry, mutual exclusion with `rules`, stricter class, deny names), the agent board (quiet card, exec line, deny hold, alert does not replace a deny, same-name pid, pid reuse, hint word), and the terminal frame strings. There are no tests in `asprey` or `asprey-ebpf`. `./scripts/check.sh` does not attach the LSM programs.
+After the tests it requires the line `ExecStart=/usr/bin/asprey` in `packaging/asprey.service` and runs `systemd-analyze verify` on a temporary copy whose `ExecStart` is `/bin/true`. It does not need `/usr/bin/asprey` to exist, does not need root, and does not build the eBPF object.
+
+Tests live in the same file under `#[cfg(test)]`. They cover policy (including `policies/default.json` against `Policy::builtin()`), which resolved action would terminate, the kill gate, component rules and `resolve_action`, ancestry, re-parent, pid reuse, exit-before-fork, prune, `/proc` stat, descendant discovery, sockaddr formatting, the JSON line, the tracefs accept/reject check, the deny-layout BTF check, the known-agent catalog (`--auto`) and the installed-path report, the status tracker, one check that `interpret`, `enforcement_action`, and `StatusTracker` agree on one event, the track-map plans (`plan_reconcile`, `plan_sync_seed`), and the boot file (`parse_config`, `load_boot_config`, `resolve`, including that a missing file uses the example, the shipped `actions` map, the shipped key-filename `files` denies, the shipped `policy:` section equals `Policy::builtin()`, and a selector flag ignores a file that sets `enforce` and `actions`; the SHA-256 of the parsed text, the example hash when the file is missing, and `install_boot_file` at directory `0700` and file `0600`, with a bad YAML writing nothing), the identity line (`sha256_hex`, `gnu_build_id`, `format_identity_line`), the `actions` map (eight classes, `deny` on components, basenames, and a slash-free `files` entry, mutual exclusion with `rules`, stricter class, deny names), the agent board (quiet card, exec line, deny hold, alert does not replace a deny, same-name pid, pid reuse, hint word), and the terminal frame strings. There are no tests in `asprey` or `asprey-ebpf`. `./scripts/check.sh` does not attach the LSM programs.
 
 The script lints `asprey-core` and `asprey-common` only. The daemon crate and the eBPF crate need a separate, explicit request. Clippy on `asprey` builds the eBPF object.
 
