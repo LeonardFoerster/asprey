@@ -38,7 +38,7 @@ pub use discover::{
     read_info, read_info_with, select_tree, task_dir,
 };
 pub use enforce::{EnforceAction, EnforceGate, enforce_gate, enforcement_action};
-pub use identity::{format_identity_line, sha256_hex};
+pub use identity::{format_identity_line, gnu_build_id, sha256_hex};
 pub use layout::{validate_deny_layout, validate_extended_layout, validate_trace_formats};
 pub use observe::{
     EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,

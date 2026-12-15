@@ -89,6 +89,59 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+/// GNU build-id note from an ELF64 little-endian image, or `None`.
+///
+/// `PT_NOTE` records are 4-byte padded. A short buffer, a different class
+/// or endianness, or a note that runs past the file returns `None`.
+pub fn gnu_build_id(elf: &[u8]) -> Option<String> {
+    if elf.len() < 64 || elf.get(0..4)? != b"\x7fELF" || elf.get(4)? != &2 || elf.get(5)? != &1 {
+        return None;
+    }
+    let phoff = u64::from_le_bytes(elf.get(32..40)?.try_into().ok()?) as usize;
+    let phentsize = u16::from_le_bytes(elf.get(54..56)?.try_into().ok()?) as usize;
+    let phnum = u16::from_le_bytes(elf.get(56..58)?.try_into().ok()?) as usize;
+    if phentsize < 56 || phnum > 512 {
+        return None;
+    }
+    for i in 0..phnum {
+        let off = phoff.checked_add(i.checked_mul(phentsize)?)?;
+        let ph = elf.get(off..off.checked_add(56)?)?;
+        let p_type = u32::from_le_bytes(ph.get(0..4)?.try_into().ok()?);
+        if p_type != 4 {
+            continue;
+        }
+        let p_offset = u64::from_le_bytes(ph.get(8..16)?.try_into().ok()?) as usize;
+        let p_filesz = u64::from_le_bytes(ph.get(32..40)?.try_into().ok()?) as usize;
+        let notes = elf.get(p_offset..p_offset.checked_add(p_filesz)?)?;
+        if let Some(id) = note_build_id(notes) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn note_build_id(mut notes: &[u8]) -> Option<String> {
+    while notes.len() >= 12 {
+        let namesz = u32::from_le_bytes(notes.get(0..4)?.try_into().ok()?) as usize;
+        let descsz = u32::from_le_bytes(notes.get(4..8)?.try_into().ok()?) as usize;
+        let ntype = u32::from_le_bytes(notes.get(8..12)?.try_into().ok()?);
+        let name_pad = namesz.checked_add(3)? & !3;
+        let desc_pad = descsz.checked_add(3)? & !3;
+        let total = 12usize.checked_add(name_pad)?.checked_add(desc_pad)?;
+        if notes.len() < total {
+            return None;
+        }
+        let name = notes.get(12..12 + namesz)?;
+        let desc_off = 12 + name_pad;
+        let desc = notes.get(desc_off..desc_off + descsz)?;
+        if ntype == 3 && name.starts_with(b"GNU\0") {
+            return Some(desc.iter().map(|byte| format!("{byte:02x}")).collect());
+        }
+        notes = notes.get(total..)?;
+    }
+    None
+}
+
 /// One stderr line. Whitespace in `git` becomes `_`. Other fields are copied.
 pub fn format_identity_line(
     build_id: &str,
@@ -108,7 +161,7 @@ pub fn format_identity_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{format_identity_line, sha256_hex};
+    use super::{format_identity_line, gnu_build_id, sha256_hex};
 
     #[test]
     fn sha256_of_abc_is_the_nist_vector() {
@@ -136,5 +189,72 @@ mod tests {
         // Five spaces: one between each of the six fields. The space in
         // `0.2.0 dirty` must already be an underscore.
         assert_eq!(line.matches(' ').count(), 5);
+    }
+
+    #[test]
+    fn gnu_build_id_reads_one_pt_note() {
+        let elf = elf_with_note(4, 3, b"GNU\0", &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(gnu_build_id(&elf).as_deref(), Some("11223344"));
+    }
+
+    #[test]
+    fn gnu_build_id_rejects_a_short_or_foreign_elf() {
+        assert_eq!(gnu_build_id(b""), None);
+        assert_eq!(gnu_build_id(b"\x7fELF"), None);
+        let mut elf = elf_with_note(4, 3, b"GNU\0", &[0x11]);
+        elf[4] = 1; // ELFCLASS32
+        assert_eq!(gnu_build_id(&elf), None);
+        let foreign = elf_with_note(4, 1, b"GNU\0", &[0x11, 0x22, 0x33, 0x44]);
+        assert_eq!(gnu_build_id(&foreign), None);
+    }
+
+    fn elf_with_note(namesz: u32, ntype: u32, name: &[u8], desc: &[u8]) -> Vec<u8> {
+        fn push_u16(buf: &mut Vec<u8>, v: u16) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_u32(buf: &mut Vec<u8>, v: u32) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        fn push_u64(buf: &mut Vec<u8>, v: u64) {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let name_pad = (name.len() + 3) & !3;
+        let desc_pad = (desc.len() + 3) & !3;
+        let note_len = 12 + name_pad + desc_pad;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x7fELF");
+        buf.extend_from_slice(&[2, 1, 1]);
+        buf.extend_from_slice(&[0u8; 9]);
+        push_u16(&mut buf, 3);
+        push_u16(&mut buf, 62);
+        push_u32(&mut buf, 1);
+        push_u64(&mut buf, 0);
+        push_u64(&mut buf, 64);
+        push_u64(&mut buf, 0);
+        push_u32(&mut buf, 0);
+        push_u16(&mut buf, 64);
+        push_u16(&mut buf, 56);
+        push_u16(&mut buf, 1);
+        push_u16(&mut buf, 0);
+        push_u16(&mut buf, 0);
+        push_u16(&mut buf, 0);
+        assert_eq!(buf.len(), 64);
+        push_u32(&mut buf, 4);
+        push_u32(&mut buf, 4);
+        push_u64(&mut buf, 120);
+        push_u64(&mut buf, 0);
+        push_u64(&mut buf, 0);
+        push_u64(&mut buf, note_len as u64);
+        push_u64(&mut buf, note_len as u64);
+        push_u64(&mut buf, 4);
+        assert_eq!(buf.len(), 120);
+        push_u32(&mut buf, namesz);
+        push_u32(&mut buf, desc.len() as u32);
+        push_u32(&mut buf, ntype);
+        buf.extend_from_slice(name);
+        buf.extend(std::iter::repeat(0).take(name_pad - name.len()));
+        buf.extend_from_slice(desc);
+        buf.extend(std::iter::repeat(0).take(desc_pad - desc.len()));
+        buf
     }
 }
