@@ -26,11 +26,12 @@ use asprey_core::{
     ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusCursor,
     StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
     alerts_include_medium, apply_agent_file, deny_names, enabled_agent_ids, enforce_gate,
-    enforcement_action, event_from_bytes, include_known_agents, installed_agents, interpret,
-    known_agent_ids, list_briefs_for, load_boot_config, merge_installed, parse_agents,
-    parse_proc_stat, plan_reconcile, plan_sync_seed, read_cwd, read_info_with,
-    read_install_entries, record_component_match, resolve, resolve_event, seed_agents, select_tree,
-    task_dir, to_json_line, validate_trace_formats,
+    enforcement_action, event_from_bytes, format_identity_line, gnu_build_id, include_known_agents,
+    install_boot_file, installed_agents, interpret, known_agent_ids, list_briefs_for,
+    load_boot_config, merge_installed, parse_agents, parse_proc_stat, plan_reconcile,
+    plan_sync_seed, read_cwd, read_info_with, read_install_entries, record_component_match,
+    resolve, resolve_event, seed_agents, select_tree, task_dir, to_json_line,
+    validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -118,6 +119,12 @@ enum Cmd {
     Tui {
         #[arg(long, default_value = ui_log::UI_SOCK_NAME)]
         socket: String,
+    },
+
+    /// Parse a boot file and write it to /etc/asprey/config.yml. Does not attach.
+    InstallBoot {
+        /// YAML to parse before any write.
+        path: PathBuf,
     },
 }
 
@@ -223,8 +230,15 @@ fn write_private_file(path: &Path, body: &str) -> io::Result<()> {
 fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
     mask_process_identity();
-    if let Some(Cmd::Tui { socket }) = opt.cmd {
-        return ui_log::run_tui(&socket);
+    match opt.cmd {
+        Some(Cmd::Tui { socket }) => return ui_log::run_tui(&socket),
+        Some(Cmd::InstallBoot { path }) => {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|err| anyhow::anyhow!("read {}: {err}", path.display()))?;
+            install_boot_file(&text, Path::new("/etc/asprey")).map_err(anyhow::Error::msg)?;
+            return Ok(());
+        }
+        None => {}
     }
     let flags = flag_set(&opt);
     // A selector flag is a one-off run and skips the boot file and the
@@ -239,8 +253,12 @@ fn main() -> anyhow::Result<()> {
                 .map_err(anyhow::Error::msg)?,
         )
     };
-    let from_example = boot.as_ref().is_some_and(|boot| boot.from_example);
-    let file = boot.map(|boot| boot.config);
+    let boot_sha256 = match &boot {
+        Some(loaded) => loaded.boot_sha256.clone(),
+        None => "none".to_string(),
+    };
+    let from_example = boot.as_ref().is_some_and(|loaded| loaded.from_example);
+    let file = boot.map(|loaded| loaded.config);
     let run = resolve(file, flags).map_err(anyhow::Error::msg)?;
     let mut selector = Selector {
         pids: run.pids.clone(),
@@ -362,10 +380,10 @@ fn main() -> anyhow::Result<()> {
     let deny_names = deny_names(&policy, run.actions.as_ref(), &run.rules, &run.files)
         .map_err(|err| anyhow::anyhow!("{err}. Refusing to attach"))?;
     let mut probe = load::load(!deny_names.is_empty())?;
-    load::fill_deny(&mut probe, &deny_names)?;
+    let path_rules = load::fill_deny(&mut probe, &deny_names)?;
     let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let inode_paths = load::collect_deny_inode_paths(&deny_names, home_dir.as_deref());
-    load::fill_inodes(&mut probe, &inode_paths)?;
+    let inode_rules = load::fill_inodes(&mut probe, &inode_paths)?;
     let our_pid = process::id();
     load::set_stealth_pid(&mut probe, our_pid)?;
     let mut tree = ProcTree::new();
@@ -398,6 +416,20 @@ fn main() -> anyhow::Result<()> {
     let mut status_refresh = status
         .as_ref()
         .map(|_| StatusRefresh::new(Duration::from_millis(status_refresh_ms)));
+    let build_id = std::fs::read("/proc/self/exe")
+        .ok()
+        .and_then(|bytes| gnu_build_id(&bytes))
+        .unwrap_or_else(|| "unknown".to_string());
+    log::info!(
+        "{}",
+        format_identity_line(
+            &build_id,
+            env!("ASPREY_GIT_DESCRIBE"),
+            &boot_sha256,
+            path_rules,
+            inode_rules,
+        )
+    );
     log::info!("attached; watching for agent activity");
     if tree.is_empty() {
         log::warn!("no process matched the selector yet; rescanning");

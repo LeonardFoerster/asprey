@@ -230,7 +230,8 @@ fn bpf_lsm_ready() -> bool {
 
 /// Insert deny names. A failed insert refuses to attach; the caller drops
 /// `Probe` before the `/proc` scan, so the map is never used half-filled.
-pub fn fill_deny(probe: &mut Probe, names: &[String]) -> anyhow::Result<()> {
+pub fn fill_deny(probe: &mut Probe, names: &[String]) -> anyhow::Result<usize> {
+    let mut inserted = 0usize;
     for name in names {
         let bytes = name.as_bytes();
         if bytes.len() >= DENY_KEY_LEN {
@@ -241,14 +242,16 @@ pub fn fill_deny(probe: &mut Probe, names: &[String]) -> anyhow::Result<()> {
         probe.deny.insert(key, 1u8, 0).map_err(|err| {
             anyhow::anyhow!("insert deny name `{name}`: {err}. Refusing to attach")
         })?;
+        inserted += 1;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// Insert `(s_dev, i_ino)` keys for existing protected paths so
 /// `open_by_handle_at` and bind mounts cannot bypass `PATH_RULES`.
-pub fn fill_inodes(probe: &mut Probe, paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+pub fn fill_inodes(probe: &mut Probe, paths: &[std::path::PathBuf]) -> anyhow::Result<usize> {
     use std::os::unix::fs::MetadataExt;
+    let mut inserted = 0usize;
     for path in paths {
         let Ok(meta) = std::fs::metadata(path) else {
             continue;
@@ -268,8 +271,9 @@ pub fn fill_inodes(probe: &mut Probe, paths: &[std::path::PathBuf]) -> anyhow::R
                 path.display()
             )
         })?;
+        inserted += 1;
     }
-    Ok(())
+    Ok(inserted)
 }
 
 /// Resolve existing files/directories matching `deny_names` (plus stealth

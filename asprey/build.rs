@@ -1,7 +1,29 @@
 use anyhow::{Context as _, anyhow};
 use aya_build::Toolchain;
 
+fn git_describe() -> String {
+    let output = match std::process::Command::new("git")
+        .args(["describe", "--tags", "--always", "--dirty"])
+        .output()
+    {
+        Ok(output) => output,
+        Err(_) => return "unknown".to_string(),
+    };
+    if !output.status.success() {
+        return "unknown".to_string();
+    }
+    let text = String::from_utf8(output.stdout).unwrap_or_default();
+    let text = text.trim();
+    if text.is_empty() {
+        "unknown".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
 fn main() -> anyhow::Result<()> {
+    println!("cargo:rustc-env=ASPREY_GIT_DESCRIBE={}", git_describe());
+    println!("cargo:rerun-if-changed=../.git/HEAD");
     let cargo_metadata::Metadata { packages, .. } = cargo_metadata::MetadataCommand::new()
         .no_deps()
         .exec()
