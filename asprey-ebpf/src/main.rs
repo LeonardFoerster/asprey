@@ -65,8 +65,13 @@ static INODE_RULES: HashMap<InodeKey, u8> = HashMap::with_max_entries(MAX_DENY_I
 #[map]
 static STEALTH_CFG: Array<StealthConfig> = Array::with_max_entries(2, 0);
 
-/// Stop at the root, or allow the call if a path is deeper than this.
+/// Stop at the root, or deny the call if the walk cannot finish.
+/// `WALK_EXHAUSTED_DENIES` is the direction. Deep tracked paths that are
+/// not secrets fail closed.
 const WALK_MAX: usize = 40;
+const WALK_ALLOW: u8 = 0;
+const WALK_DENY: u8 = 1;
+const WALK_CAP: u8 = 2;
 /// `sun_path` in `sockaddr_un`. The hook copies this many bytes once.
 const UNIX_PATH_MAX: u32 = 108;
 
@@ -87,6 +92,7 @@ fn bump(which: Stat) {
             Stat::Emitted => counters.emitted = counters.emitted.wrapping_add(1),
             Stat::Dropped => counters.dropped = counters.dropped.wrapping_add(1),
             Stat::MapFull => counters.map_full = counters.map_full.wrapping_add(1),
+            Stat::WalkCap => counters.walk_cap = counters.walk_cap.wrapping_add(1),
         }
     }
 }
@@ -95,6 +101,7 @@ enum Stat {
     Emitted,
     Dropped,
     MapFull,
+    WalkCap,
 }
 
 #[inline(always)]
@@ -397,6 +404,13 @@ fn enoent() -> i32 {
     neg_errno(0xffff_fffe)
 }
 
+fn finish_walk(code: u8) -> i32 {
+    if code == WALK_CAP {
+        bump(Stat::WalkCap);
+    }
+    if code == WALK_ALLOW { 0 } else { enoent() }
+}
+
 /// `-EPERM` (`-1`).
 #[inline(always)]
 fn eperm() -> i32 {
@@ -459,7 +473,7 @@ pub fn lsm_open(ctx: LsmContext) -> i32 {
             return enoent();
         }
     }
-    if file_denied(file) { enoent() } else { 0 }
+    finish_walk(file_denied(file))
 }
 
 #[lsm(hook = "inode_getattr")]
@@ -476,7 +490,7 @@ pub fn lsm_getattr(ctx: LsmContext) -> i32 {
             }
         }
     }
-    if path_denied(path) { enoent() } else { 0 }
+    finish_walk(path_denied(path))
 }
 
 #[lsm(hook = "bprm_check_security")]
@@ -494,7 +508,7 @@ pub fn lsm_exec(ctx: LsmContext) -> i32 {
             return enoent();
         }
     }
-    if file_denied(file) { enoent() } else { 0 }
+    finish_walk(file_denied(file))
 }
 
 #[lsm(hook = "socket_connect")]
@@ -538,9 +552,9 @@ pub fn lsm_ptrace(ctx: LsmContext) -> i32 {
     eperm()
 }
 
-fn file_denied(file: *const u8) -> bool {
+fn file_denied(file: *const u8) -> u8 {
     if file.is_null() {
-        return false;
+        return WALK_ALLOW;
     }
     path_denied(file.wrapping_add(FILE_F_PATH_OFF))
 }
@@ -548,28 +562,28 @@ fn file_denied(file: *const u8) -> bool {
 /// Not inlined: one bounded loop, so the 512-byte stack is not shared with
 /// the unix path buffer. Walks both `d_parent` and `vfsmount` boundaries.
 #[inline(never)]
-fn path_denied(path: *const u8) -> bool {
+fn path_denied(path: *const u8) -> u8 {
     let Some(mut dentry) = read_ptr(path, PATH_DENTRY_OFF) else {
-        return false;
+        return WALK_ALLOW;
     };
     let mut mnt = read_ptr(path, PATH_MNT_OFF);
     let mut steps = 0;
     while steps < WALK_MAX {
         if name_denied(dentry) {
-            return true;
+            return WALK_DENY;
         }
         if let Some(cur_mnt) = mnt {
             if let Some(mnt_root) = read_ptr(cur_mnt, VFSMOUNT_ROOT_OFF) {
                 if dentry == mnt_root {
                     let mount = cur_mnt.wrapping_sub(MOUNT_MNT_OFF);
                     let Some(parent_mount) = read_ptr(mount, MOUNT_PARENT_OFF) else {
-                        return false;
+                        return WALK_ALLOW;
                     };
                     if parent_mount == mount {
-                        return false;
+                        return WALK_ALLOW;
                     }
                     let Some(mountpoint) = read_ptr(mount, MOUNT_MOUNTPOINT_OFF) else {
-                        return false;
+                        return WALK_ALLOW;
                     };
                     dentry = mountpoint;
                     mnt = Some(parent_mount.wrapping_add(MOUNT_MNT_OFF));
@@ -579,16 +593,20 @@ fn path_denied(path: *const u8) -> bool {
             }
         }
         let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) else {
-            return false;
+            return WALK_ALLOW;
         };
         // `dentry == d_parent` is the root. Its name was just checked.
         if parent == dentry {
-            return false;
+            return WALK_ALLOW;
         }
         dentry = parent;
         steps += 1;
     }
-    false
+    if asprey_common::WALK_EXHAUSTED_DENIES {
+        WALK_CAP
+    } else {
+        WALK_ALLOW
+    }
 }
 
 fn name_denied(dentry: *const u8) -> bool {

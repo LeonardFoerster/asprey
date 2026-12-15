@@ -153,6 +153,7 @@ pub struct Counters {
     pub emitted: u64,
     pub dropped: u64,
     pub map_full: u64,
+    pub walk_cap: u64,
 }
 
 /// Runtime stealth configuration shared with the eBPF `lsm_open` hook.
@@ -183,7 +184,7 @@ const _: () = assert!(core::mem::offset_of!(Event, comm) == 40);
 const _: () = assert!(core::mem::offset_of!(Event, target) == 56);
 const _: () = assert!(core::mem::size_of::<TrackedProc>() == 16);
 const _: () = assert!(core::mem::align_of::<TrackedProc>() == 8);
-const _: () = assert!(core::mem::size_of::<Counters>() == 24);
+const _: () = assert!(core::mem::size_of::<Counters>() == 32);
 const _: () = assert!(core::mem::size_of::<StealthConfig>() == 24);
 const _: () = assert!(core::mem::size_of::<[u8; DENY_KEY_LEN]>() == 32);
 const _: () = assert!(core::mem::size_of::<InodeKey>() == 16);

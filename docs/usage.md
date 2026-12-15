@@ -614,7 +614,7 @@ attached; watching for agent activity
 Every `--stats-ms` interval, and once on a clean exit, stderr gets one info line:
 
 ```
-events_received=… events_logged=… events_suppressed=… events_malformed=… alerts_high=… alerts_medium=… events_enforced=… tracked_tasks=… tree_nodes=… tree_alive=… emitted=… dropped=… map_full=…
+events_received=… events_logged=… events_suppressed=… events_malformed=… alerts_high=… alerts_medium=… events_enforced=… tracked_tasks=… tree_nodes=… tree_alive=… emitted=… dropped=… map_full=… walk_cap=…
 ```
 
 | Field | Meaning |
@@ -631,6 +631,7 @@ events_received=… events_logged=… events_suppressed=… events_malformed=…
 | `emitted` | Successful ring writes, summed across CPUs |
 | `dropped` | Failed ring writes, summed across CPUs |
 | `map_full` | Failed `TRACKED` inserts on fork, summed across CPUs |
+| `walk_cap` | Tracked opens denied because the dentry walk reached 40 steps, summed across CPUs. The line has no path |
 
 A failed stats read is `stats read failed: …` at warn, and the loop continues. `--stats-ms 0` skips the periodic line only.
 

@@ -334,11 +334,13 @@ pub fn sum_counters(stats: &PerCpuArray<MapData, Counters>) -> anyhow::Result<Co
         emitted: 0,
         dropped: 0,
         map_full: 0,
+        walk_cap: 0,
     };
     for cpu in values.iter() {
         total.emitted = total.emitted.wrapping_add(cpu.emitted);
         total.dropped = total.dropped.wrapping_add(cpu.dropped);
         total.map_full = total.map_full.wrapping_add(cpu.map_full);
+        total.walk_cap = total.walk_cap.wrapping_add(cpu.walk_cap);
     }
     Ok(total)
 }

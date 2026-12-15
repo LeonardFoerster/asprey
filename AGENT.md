@@ -110,7 +110,7 @@ All types in `asprey-common` are `repr(C)`, have no pointers, and have no paddin
 | --- | --- |
 | `Event` | 256 bytes, align 8. `comm` at offset 40, `target` at offset 56 |
 | `TrackedProc` | 16 bytes: `root_tgid`, `ppid`, `starttime` |
-| `Counters` | 24 bytes: `emitted`, `dropped`, `map_full` |
+| `Counters` | 32 bytes: `emitted`, `dropped`, `map_full`, `walk_cap` |
 | `COMM_LEN` | 16, including the trailing NUL |
 | `TARGET_LEN` | 200, so one event fits in the 512-byte eBPF stack |
 | `KIND_*` | `fork` 1, `exec` 2, `exit` 3, `open` 4, `connect` 5. Anything else is the name `other` |

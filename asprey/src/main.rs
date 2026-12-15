@@ -919,7 +919,7 @@ struct Metrics {
 fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
     match sum_counters(&probe.stats) {
         Ok(counters) => log::info!(
-            "events_received={} events_logged={} events_suppressed={} events_malformed={} alerts_high={} alerts_medium={} events_enforced={} tracked_tasks={} tree_nodes={} tree_alive={} emitted={} dropped={} map_full={}",
+            "events_received={} events_logged={} events_suppressed={} events_malformed={} alerts_high={} alerts_medium={} events_enforced={} tracked_tasks={} tree_nodes={} tree_alive={} emitted={} dropped={} map_full={} walk_cap={}",
             metrics.received,
             metrics.logged,
             metrics.suppressed,
@@ -932,7 +932,8 @@ fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
             tree.alive_len(),
             counters.emitted,
             counters.dropped,
-            counters.map_full
+            counters.map_full,
+            counters.walk_cap
         ),
         Err(err) => log::warn!("stats read failed: {err}"),
     }
