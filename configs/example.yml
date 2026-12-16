@@ -13,24 +13,27 @@ enforce: true
 # Alert JSON. packaging/asprey.service creates this directory.
 log_file: /var/log/asprey/events.json
 # One action per detection class. Mutually exclusive with `rules`.
-# Components are denied from policy.sensitive_components. A denied
-# component denies that directory and files opened inside it. Suffixes
-# and component paths kill. The basename class, the .env prefix, and the
-# medium classes stay alerts. Key filenames in `files` are denied.
+# Names that identify a credential are deny. Every other class on this
+# file is log. kill is not used for files. A denied component or basename
+# denies that directory and files opened inside it. .env and .env.local
+# are denied by the prefix compare. .envrc is a basename, not that prefix.
+# Suffixes and component paths stay log. The inode pin fails those opens.
+# SIGKILL is not that control. Key filenames in `files` are denied.
 actions:
   sensitive_components: deny
-  sensitive_component_prefixes: log
-  sensitive_basenames: log
-  sensitive_suffixes: kill
-  sensitive_component_paths: kill
+  sensitive_component_prefixes: deny
+  sensitive_basenames: deny
+  sensitive_suffixes: log
+  sensitive_component_paths: log
   unexpected_exec: log
   metadata_endpoint: log
   unusual_connect: log
-# Deny on this list is a name with no '/'. That name goes into DENY_COMP.
+# Deny on this list is a name with no '/'. That name goes into PATH_RULES.
 # The hook matches it on any dentry in the walk, so a directory of that
 # name is denied, and so is a file opened inside it.
-# credentials, secrets.json, and .envrc stay alerts through the basename
-# class. .netrc is already a denied component and is stored once.
+# credentials, secrets.json, and .envrc are exact deny basenames.
+# A directory of that name is denied too. .netrc is already a denied
+# component and is stored once. kill is not used on this list.
 files:
   - path: "id_rsa"
     action: deny
@@ -59,8 +62,9 @@ files:
 # Detection lists. Equal to Policy::builtin() until this file is edited.
 # This section replaces the compiled lists. It does not merge. An actions
 # run keeps sensitive_components, so a name added there is denied. That
-# denies the directory of that name and files opened inside it. A
-# basename stays an alert. A suffix or a component path is killed.
+# denies the directory of that name and files opened inside it. A denied
+# basename is an exact PATH_RULES key. .env is not inserted. A suffix or
+# a component path on this file is log.
 policy:
   sensitive_components:
     - ".ssh"

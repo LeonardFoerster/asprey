@@ -121,7 +121,7 @@ asprey-core/src/report.rs  plain terminal frame, panels, and the operations-log 
 
 1. Extend `Policy::builtin` in `asprey-core/src/policy.rs`.
 2. Mirror the same JSON in `policies/default.json`. `shipped_policy_file_matches_builtin` compares them.
-3. Mirror the same lists under `policy:` in `configs/example.yml` and `configs/config.yml`. `shipped_policy_matches_builtin` compares them. The shipped `actions` map denies `sensitive_components`, kills suffixes and component paths, and logs the other classes. A file that uses `rules` instead still clears `sensitive_components`, so a denied component on that file belongs under `rules`.
+3. Mirror the same lists under `policy:` in `configs/example.yml` and `configs/config.yml`. `shipped_policy_matches_builtin` compares them. The shipped `actions` map denies credential names (`sensitive_components`, `sensitive_component_prefixes`, and `sensitive_basenames`) and logs every other class. `kill` is not used for files. A file that uses `rules` instead still clears `sensitive_components`, so a denied component on that file belongs under `rules`.
 4. Match the case from `Policy::alerts`. Reuse an existing code or add a `pub const` next to `ALERT_*`, and set `Severity` on the `Alert`.
 5. Add a unit test next to the other policy tests.
 6. Run `cargo test -p asprey-core`.
@@ -151,7 +151,7 @@ Break these only on purpose, and update the test and the docs.
 
 - `policies/default.json` equals `Policy::builtin()`. The `policy:` section of `configs/example.yml` and `configs/config.yml` equals that same value. A boot file that omits `policy:` still uses the compiled lists. Missing keys load as empty lists. Unknown keys do not parse.
 - `.ssh` matches as a whole component. `environment` is not an `.env` prefix. `.envrc` is a basename. `/etc/sudoers.bak` is not `/etc/sudoers`. `/etc/sudoers.d/90-cloud` is under `/etc/sudoers.d`. `.config/gh-other` is not `.config/gh`.
-- A slash-free `files` path may be `deny` and is inserted into `DENY_COMP`. A path that contains `/` stays `log` or `kill`. The shipped file denies the key filenames and leaves `credentials` and `secrets.json` as `log`.
+- A slash-free `files` path may be `deny` and is inserted into `DENY_COMP`. A path that contains `/` stays `log` or `kill`. The shipped file denies the key filenames. `credentials` and `secrets.json` are `deny` through `sensitive_basenames`.
 - A connect is a sensitive unix path, else a metadata address, else an unusual port. Localhost on port 4444 is unusual. Port 9 is not.
 - An exec can carry both `sensitive_path` (high) and `unexpected_exec` (medium). `severity` is high.
 - Fork and exit do not alert.

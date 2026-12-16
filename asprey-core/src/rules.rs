@@ -473,6 +473,7 @@ pub fn component_path(kind: u32, target: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parse_config;
 
     fn rule(path: &str, action: RuleAction) -> ComponentRule {
         ComponentRule {
@@ -887,5 +888,28 @@ mod tests {
                 .unwrap_err();
         assert!(err.contains("sensitive_component_prefixes"), "{err}");
         assert!(err.contains(".secret"), "{err}");
+    }
+
+    #[test]
+    fn shipped_deny_covers_basenames_and_not_the_env_prefix_key() {
+        let text = include_str!("../../configs/example.yml");
+        let config = parse_config(text).unwrap();
+        let actions = config.actions.unwrap();
+        let policy = config.policy.unwrap_or_else(Policy::builtin);
+        let names = deny_names(&policy, Some(&actions), &config.rules, &config.files).unwrap();
+        assert!(names.iter().any(|name| name == "credentials"));
+        assert!(names.iter().any(|name| name == "secrets.json"));
+        assert!(names.iter().any(|name| name == ".envrc"));
+        assert!(!names.iter().any(|name| name == ".env"));
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == ".netrc")
+                .count(),
+            1
+        );
+        assert!(
+            env_prefix_deny_enabled(Some(&actions), &policy.sensitive_component_prefixes).unwrap()
+        );
     }
 }

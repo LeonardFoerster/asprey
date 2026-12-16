@@ -563,28 +563,44 @@ mod tests {
         assert!(config.rules.is_empty());
         let actions = config.actions.expect("actions");
         assert_eq!(actions.sensitive_components, RuleAction::Deny);
-        assert_eq!(actions.sensitive_component_prefixes, RuleAction::Log);
-        assert_eq!(actions.sensitive_basenames, RuleAction::Log);
-        assert_eq!(actions.sensitive_suffixes, RuleAction::Kill);
-        assert_eq!(actions.sensitive_component_paths, RuleAction::Kill);
+        assert_eq!(actions.sensitive_component_prefixes, RuleAction::Deny);
+        assert_eq!(actions.sensitive_basenames, RuleAction::Deny);
+        assert_eq!(actions.sensitive_suffixes, RuleAction::Log);
+        assert_eq!(actions.sensitive_component_paths, RuleAction::Log);
         assert_eq!(actions.unexpected_exec, RuleAction::Log);
         assert_eq!(actions.metadata_endpoint, RuleAction::Log);
         assert_eq!(actions.unusual_connect, RuleAction::Log);
+        let policy = config.policy.as_ref().unwrap();
         let names = deny_names(
-            config.policy.as_ref().unwrap(),
+            policy,
             config.actions.as_ref(),
             &config.rules,
             &config.files,
         )
         .unwrap();
         let mut expected: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
+        for name in &policy.sensitive_basenames {
+            if !expected.iter().any(|have| have == name) {
+                expected.push(name.clone());
+            }
+        }
         for path in key_files {
             if !expected.iter().any(|name| name == path) {
                 expected.push((*path).to_string());
             }
         }
         assert_eq!(names, expected);
-        assert!(!names.iter().any(|name| name == "credentials"));
+        assert!(names.iter().any(|name| name == "credentials"));
+        assert!(names.iter().any(|name| name == "secrets.json"));
+        assert!(names.iter().any(|name| name == ".envrc"));
+        assert!(!names.iter().any(|name| name == ".env"));
+        assert_eq!(
+            names
+                .iter()
+                .filter(|name| name.as_str() == ".netrc")
+                .count(),
+            1
+        );
         assert!(!names.iter().any(|name| name.contains('/')));
         let run = resolve(Some(config.clone()), FlagSet::default()).unwrap();
         assert!(run.auto);
@@ -610,42 +626,52 @@ mod tests {
                 Some(RuleAction::Deny),
                 "sensitive_components",
             ),
-            (KIND_OPEN, "/tmp/id_ed25519", Some(RuleAction::Deny), ""),
-            (KIND_OPEN, "/tmp/kubeconfig", Some(RuleAction::Deny), ""),
+            (
+                KIND_OPEN,
+                "/tmp/id_ed25519",
+                Some(RuleAction::Deny),
+                "sensitive_basenames",
+            ),
+            (
+                KIND_OPEN,
+                "/tmp/kubeconfig",
+                Some(RuleAction::Deny),
+                "sensitive_basenames",
+            ),
             (
                 KIND_OPEN,
                 "/tmp/credentials",
-                Some(RuleAction::Log),
+                Some(RuleAction::Deny),
                 "sensitive_basenames",
             ),
             (
                 KIND_OPEN,
                 "/tmp/secrets.json",
-                Some(RuleAction::Log),
+                Some(RuleAction::Deny),
                 "sensitive_basenames",
             ),
             (
                 KIND_OPEN,
                 "/home/a/app/.env.local",
-                Some(RuleAction::Log),
+                Some(RuleAction::Deny),
                 "sensitive_component_prefixes",
             ),
             (
                 KIND_OPEN,
                 "/etc/shadow",
-                Some(RuleAction::Kill),
+                Some(RuleAction::Log),
                 "sensitive_suffixes",
             ),
             (
                 KIND_OPEN,
                 "/etc/sudoers.d/90-cloud",
-                Some(RuleAction::Kill),
+                Some(RuleAction::Log),
                 "sensitive_suffixes",
             ),
             (
                 KIND_OPEN,
                 "/home/a/.config/gh/hosts.yml",
-                Some(RuleAction::Kill),
+                Some(RuleAction::Log),
                 "sensitive_component_paths",
             ),
             (
