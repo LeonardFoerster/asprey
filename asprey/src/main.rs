@@ -907,7 +907,10 @@ fn terminate_group(
 ) -> Result<(), String> {
     let expected = match probe.tracked.get(&pid, 0) {
         Ok(info) => info.starttime,
-        Err(_) => 0,
+        Err(aya::maps::MapError::KeyNotFound) => {
+            return Err("starttime not stamped".to_string());
+        }
+        Err(_) => return Err("map-read".to_string()),
     };
     let live = live_starttime(proc_root, pid);
     if let EnforceGate::Skip(reason) = enforce_gate(pid, our_pid, expected, live) {

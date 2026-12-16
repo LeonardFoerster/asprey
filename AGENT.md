@@ -222,9 +222,9 @@ Do not put the rule in the kernel. Do not canonicalize paths in the matcher.
 
 `enforcement_action` returns terminate only when the resolved action is `kill`. A component `deny` or `log` does not. A built-in `sensitive_path` that is not a component rule is `log`, including when `enforce` is on, on a run that omits `actions`. That includes a sensitive open, a sensitive exec (including one that also has `unexpected_exec`), and a unix connect whose path is sensitive. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations unless `actions` sets that class to `kill`. A class set to `log` stays an observation even when `enforce` is on. A component match reports `sensitive_path` at high severity for `deny`, `kill`, and `log`.
 
-`terminate_group` reads the `TRACKED` starttime for the event's thread-group id (`pid`, not `tid`) and calls `enforce_gate`. On `Kill` it calls `kill(pid, SIGKILL)`, logs `enforced action=kill signal=KILL`, increments `events_enforced`, and marks the status sample `BLOCKED`. A skip or a failed `kill` logs `enforced fallback=alert-only` and leaves the sample unblocked, so that high-severity event stays `ALERT`.
+`terminate_group` reads the `TRACKED` starttime for the event's thread-group id (`pid`, not `tid`). A missing key or any other map error returns before `enforce_gate`. Otherwise it calls `enforce_gate`. On `Kill` it calls `kill(pid, SIGKILL)`, logs `enforced action=kill signal=KILL`, increments `events_enforced`, and marks the status sample `BLOCKED`. A skip or a failed `kill` logs `enforced fallback=alert-only` and leaves the sample unblocked, so that high-severity event stays `ALERT`.
 
-The gate refuses pid 0, pid 1, and the daemon's own pid. When the stored starttime is non-zero it also refuses a missing `/proc/<pid>/stat` and a starttime that does not match. Starttime 0, or a missing `TRACKED` key, skips those two checks and the daemon still calls `kill`. The `/proc` read and the `kill` are not atomic.
+The gate refuses pid 0, pid 1, and the daemon's own pid. It does not read the map. Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. A missing key and any other map error return before the gate. The `/proc` compare still runs when the stored starttime is non-zero, and then a missing `/proc/<pid>/stat` or a starttime that does not match is refused. Pid `1` and the daemon's pid stay refused. Custom `rules` and `files` may still say `kill`. The `/proc` read and the `kill` are not atomic.
 
 Do not enforce metadata or medium alerts except through the boot file `actions` class for that code. Do not signal from a probe. `scripts/smoke.sh` does not pass `--enforce`. The live kill check is manual and is described in [docs/usage.md](docs/usage.md).
 
@@ -323,7 +323,7 @@ Do not claim the daemon attaches, that smoke passed, or that a kill landed unles
 Leave these in place unless the task names them.
 
 - `kill` does not stop the syscall that was entered. `deny` stops that call and does not undo a read of a file that is already open. The JSON line does not record the kill or the denial.
-- Starttime 0 in `TRACKED` skips the pid-reuse check and still calls `kill`. The `/proc` read and the `kill` are separate calls.
+- Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. The `/proc` compare still runs when the stored starttime is non-zero. The `/proc` read and the `kill` are separate calls.
 - Pids are the daemon's pid namespace. Container pids are not translated.
 - A child re-parented before attach is attributed only if some still-living ancestor matches the selector.
 - When the leader's map key is removed, threads that never received their own key stop matching, and their exit was never emitted.

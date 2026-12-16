@@ -33,7 +33,8 @@ pub enum EnforceGate {
 }
 
 /// `expected_starttime` is the `/proc` starttime stored for this pid.
-/// Zero means the scan has not stamped it yet. `live_starttime` is `None`
+/// Zero means the scan has not stamped it yet, so the gate does not signal.
+/// A non-zero value always compares `/proc`. `live_starttime` is `None`
 /// when `/proc/<pid>/stat` cannot be read.
 pub fn enforce_gate(
     pid: u32,
@@ -47,14 +48,16 @@ pub fn enforce_gate(
     if pid == our_pid {
         return EnforceGate::Skip("refusing to signal the daemon");
     }
-    if expected_starttime != 0 {
-        match live_starttime {
-            None => return EnforceGate::Skip("process already exited"),
-            Some(actual) if actual != expected_starttime => {
-                return EnforceGate::Skip("pid was reused");
-            }
-            Some(_) => {}
+    // An unstamped key cannot tell this pid from a reuse. Do not signal.
+    if expected_starttime == 0 {
+        return EnforceGate::Skip("starttime not stamped");
+    }
+    match live_starttime {
+        None => return EnforceGate::Skip("process already exited"),
+        Some(actual) if actual != expected_starttime => {
+            return EnforceGate::Skip("pid was reused");
         }
+        Some(_) => {}
     }
     EnforceGate::Kill
 }
@@ -159,9 +162,13 @@ mod tests {
             EnforceGate::Skip("pid was reused")
         );
         assert_eq!(enforce_gate(80, 50, 9, Some(9)), EnforceGate::Kill);
-        // Starttime 0 means the scan has not stamped the key, so the
-        // `/proc` checks are skipped and the daemon still calls `kill`.
-        assert_eq!(enforce_gate(80, 50, 0, None), EnforceGate::Kill);
-        assert_eq!(enforce_gate(80, 50, 0, Some(9)), EnforceGate::Kill);
+        assert_eq!(
+            enforce_gate(80, 50, 0, None),
+            EnforceGate::Skip("starttime not stamped")
+        );
+        assert_eq!(
+            enforce_gate(80, 50, 0, Some(9)),
+            EnforceGate::Skip("starttime not stamped")
+        );
     }
 }

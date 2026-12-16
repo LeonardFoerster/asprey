@@ -58,7 +58,7 @@ On a hit, the probe fills `ts_ns` from `bpf_ktime_get_ns`, `tid` and `pid` (tgid
 
 Path copies use `bpf_probe_read_user_str_bytes` into a 200-byte buffer. A null pointer or a failed read returns with no event and does not increment `dropped`. Connect reads the address family first. If that read fails, there is no event. If it succeeds, the event is still emitted when the rest of the copy fails. In that case `target` stays zero and userspace formats it as `af0`, while `flags` still holds the family. A successful copy is 16 bytes for `AF_INET` (2), 28 for `AF_INET6` (10), or 64 for `AF_UNIX` (1). Any other family stores only the 2-byte family.
 
-Fork inserts `{ root_tgid, ppid: parent tgid, starttime: 0 }` under the child thread id. If the insert fails, `map_full` increments and the fork event is still emitted. The insert flags are `0`, so a colliding key is replaced and its `starttime` is cleared back to 0. The next scan treats 0 as “not yet stamped” and does not discard the key for that reason.
+Fork inserts `{ root_tgid, ppid: parent tgid, starttime: 0 }` under the child thread id. If the insert fails, `map_full` increments and the fork event is still emitted. A summed `map_full` increase exits the process. The insert flags are `0`, so a colliding key is replaced and its `starttime` is cleared back to 0. The next scan treats 0 as “not yet stamped” and does not discard the key for that reason.
 
 The ring write increments per-CPU `emitted` on success and `dropped` on failure. Userspace sums them.
 
@@ -89,8 +89,8 @@ All types in `asprey-common` are `repr(C)`, have no pointers, and have no paddin
 | Item | Value |
 | --- | --- |
 | `Event` | 256 bytes, align 8. `comm` at offset 40, `target` at offset 56 |
-| `TrackedProc` | 16 bytes: `root_tgid`, `ppid`, `starttime` |
-| `Counters` | 24 bytes: `emitted`, `dropped`, `map_full` |
+| `TrackedProc` | 24 bytes, align 8: `root_tgid`, `ppid`, `starttime`, `degraded` at offset 16, `_pad` |
+| `Counters` | 32 bytes: `emitted`, `dropped`, `map_full`, `walk_cap` |
 | `COMM_LEN` | 16, including the trailing NUL |
 | `TARGET_LEN` | 200, so one event fits in the 512-byte eBPF stack with scratch |
 | `MAX_TRACKED` | 16,384 thread ids |
@@ -113,7 +113,7 @@ All types in `asprey-common` are `repr(C)`, have no pointers, and have no paddin
 
 Those choices are `plan_reconcile` and `plan_sync_seed` in `asprey-core/src/track.rs`. `plan_reconcile` takes the current `TrackedProc` and a proc snapshot. `plan_sync_seed` takes that value or a missing key, and the seed. They do not read the map, the clock, or `/proc`. The daemon classifies `task_dir` and `read_info`, inserts with flags `0`, removes by key, and writes the stderr line. A map error other than a missing key does not become a plan. `asprey-core` does not depend on `aya`.
 
-A directory that exists but cannot be read keeps the key. A stamp of an existing key writes the proc starttime onto that value and keeps `root_tgid` and `ppid`, including when the proc starttime is 0, and the daemon still inserts it. For a seed, map starttime 0 and a non-zero seed starttime is that same stamp, except `root_tgid` is filled from the seed when it is 0, and `ppid` stays the map value. For a seed, both starttimes 0, or equal non-zero starttimes, do not write the map and do not rewrite `ppid` or `root_tgid`. A non-zero map starttime that differs from the seed, including a seed starttime of 0, replaces the map value with the seed, then discards the userspace node, then refreshes it. `tree track` is logged only for an insert or that replace. Every seed that was read still refreshes the userspace node once. A root passes the executable basename. Any other pid passes an empty exe string, so a stored path such as `/usr/bin/git` is not replaced by `git`.
+A directory that exists but cannot be read keeps the key. A stamp of an existing key writes the proc starttime onto that value and keeps `root_tgid`, `ppid`, and `degraded`, including when the proc starttime is 0, and the daemon still inserts it. For a seed, map starttime 0 and a non-zero seed starttime is that same stamp, except `root_tgid` is filled from the seed when it is 0, and `ppid` stays the map value. For a seed, both starttimes 0, or equal non-zero starttimes, do not write the map and do not rewrite `ppid`, `root_tgid`, or `degraded`. A non-zero map starttime that differs from the seed, including a seed starttime of 0, replaces the map value with the seed, then discards the userspace node, then refreshes it. `tree track` is logged only for an insert or that replace. Every seed that was read still refreshes the userspace node once. A root passes the executable basename. Any other pid passes an empty exe string, so a stored path such as `/usr/bin/git` is not replaced by `git`.
 
 Existing keys are reconciled before seeds are applied. When that removes a key because starttime changed and the pid is still selected, the seed loop inserts it again. If the userspace node was present, that scan logs `tree reuse` before `tree track`. The node refresh can log another tree line between them.
 
@@ -154,9 +154,9 @@ A boot-file `rules` list names one path component and one action: `deny`, `kill`
 
 `kill` and `log` do not fail the syscall. `enforcement_action` returns terminate only when the resolved action is `kill`. That is a component `kill`, a file `kill`, or an `actions` class set to `kill`. A built-in `sensitive_path` from a matcher other than the component list stays `log` when `actions` is omitted. A component `log` stays `log`. `metadata_endpoint`, `unexpected_exec` alone, and `unusual_connect` stay observations unless `actions` sets that class to `kill`. `--alerts-only` does not turn `deny` or `kill` off. The JSON line stays `"v": 2` and gains no field. A component match is `sensitive_path` at high severity, including when the action is `log`.
 
-`terminate_group` reads the `TRACKED` starttime for the event's thread-group id (`pid`, not `tid`) and calls `enforce_gate`. On success it calls `kill(pid, SIGKILL)`, logs `enforced action=kill signal=KILL` at warn, increments `events_enforced`, and marks the status sample `BLOCKED`. A skip or a failed `kill` logs `enforced fallback=alert-only` and leaves the sample unblocked, so that high-severity event stays `ALERT`. The detection line and the JSON object are still written afterward. The JSON object has no enforcement field. One failed kill does not clear the flag.
+`terminate_group` reads the `TRACKED` starttime for the event's thread-group id (`pid`, not `tid`). A missing key or any other map error returns before `enforce_gate`. Otherwise it calls `enforce_gate`. On success it calls `kill(pid, SIGKILL)`, logs `enforced action=kill signal=KILL` at warn, increments `events_enforced`, and marks the status sample `BLOCKED`. A skip or a failed `kill` logs `enforced fallback=alert-only` and leaves the sample unblocked, so that high-severity event stays `ALERT`. The detection line and the JSON object are still written afterward. The JSON object has no enforcement field. One failed kill does not clear the flag.
 
-The gate refuses pid 0, pid 1, and the daemon's own pid. When the stored starttime is non-zero it also refuses a missing `/proc/<pid>/stat` and a starttime that does not match that file. Starttime 0, or a missing `TRACKED` key, skips those two checks and the daemon still calls `kill`. A dead pid then fails in `kill` and is logged as a fallback. The reason strings, the status wording, and the manual check are in [usage.md](usage.md#enforcement).
+The gate refuses pid 0, pid 1, and the daemon's own pid. It does not read the map. Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. A missing key and any other map error return before the gate. The `/proc` compare still runs when the stored starttime is non-zero, and then a missing `/proc/<pid>/stat` or a starttime that does not match that file is refused. Pid `1` and the daemon's pid stay refused. Custom `rules` and `files` may still say `kill`. The reason strings, the status wording, and the manual check are in [usage.md](usage.md#enforcement).
 
 ## Status
 
@@ -189,7 +189,7 @@ Derivation, for one decoded ring record:
 
 ## Current limitations
 
-- `kill` does not stop the syscall that was entered. `deny` stops that call and does not cover a read or write of a file that is already open. Neither covers `metadata_endpoint`, `unexpected_exec` alone, or `unusual_connect`. A missing or zero starttime in `TRACKED` skips the pid-reuse check on `kill`. The `/proc` read and the `kill` are separate calls, so a pid can still be reused between them. The JSON line does not record the kill or the denial. A bind mount whose dentry names are not the component can miss a `deny` rule. Details are in [usage.md](usage.md).
+- `kill` does not stop the syscall that was entered. `deny` stops that call and does not cover a read or write of a file that is already open. Neither covers `metadata_endpoint`, `unexpected_exec` alone, or `unusual_connect`. Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. The `/proc` compare still runs when the stored starttime is non-zero. The `/proc` read and the `kill` are separate calls, so a pid can still be reused between them. The JSON line does not record the kill or the denial. A bind mount whose dentry names are not the component can miss a `deny` rule. Details are in [usage.md](usage.md).
 - Pids are the daemon’s pid namespace. Container pids are not translated.
 - A child re-parented before attach is attributed only if some still-living ancestor matches the selector.
 - When the leader’s map key is removed, threads that never received their own key stop matching, and their exit was never emitted.

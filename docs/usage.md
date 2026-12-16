@@ -348,23 +348,26 @@ Each event is decided on its own. A failed kill does not clear `--enforce`. The 
 enforced fallback=alert-only reason=… pid=… tid=… ppid=… comm=…
 ```
 
-`enforce_gate` skips the signal in these cases:
+The daemon skips the signal in these cases. A missing `TRACKED` key and any other map error return before `enforce_gate`. A stored starttime of 0 is skipped by the gate after the protected-pid and daemon checks:
 
 | Condition | `reason` after `flat` |
 | --- | --- |
-| `pid` is 0 or 1 | `refusing_to_signal_a_protected_pid` |
-| `pid` is the daemon | `refusing_to_signal_the_daemon` |
+| the `TRACKED` key is missing | `starttime_not_stamped` |
+| the map read fails for another reason | `map-read` |
+| `pid` is 0 or 1, and the key was read | `refusing_to_signal_a_protected_pid` |
+| `pid` is the daemon, and the key was read | `refusing_to_signal_the_daemon` |
+| that key's starttime is 0 | `starttime_not_stamped` |
 | `TRACKED` has a non-zero starttime for that pid and `/proc/<pid>/stat` is missing | `process_already_exited` |
 | that starttime differs from `/proc/<pid>/stat` | `pid_was_reused` |
 | `kill` returns an error | `kill:_` plus the OS error |
 
-Starttime comes from the `TRACKED` entry keyed by the thread-group id. If that key is missing, or its starttime is still 0, the two `/proc` checks are skipped and `kill` is called. A dead pid then fails in `kill` and is logged as a fallback.
+Starttime comes from the `TRACKED` entry keyed by the thread-group id. Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. The `/proc` compare still runs when the stored starttime is non-zero. Pid `1` and the daemon's pid stay refused. A missing key is refused before those checks. Custom `rules` and `files` may still say `kill`.
 
 ### Known limitations
 
 - The signal is sent when the ring record is read. The open, exec, or connect has usually already finished. The process is stopped. The syscall is not undone.
 - Enforcement sees the same syscall string as detection. A symlink, `..`, a directory file descriptor, a truncated path, or an abstract unix socket that does not match the lists is not killed. A read of a file that is already open is not an event.
-- Until a scan stamps starttime, a reused pid is not recognized. The `/proc` read and the `kill` are separate calls, so a pid can still be reused after the check passes.
+- Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. The `/proc` compare still runs when the stored starttime is non-zero. The `/proc` read and the `kill` are separate calls, so a pid can still be reused after that check passes.
 - The JSON line does not say the process was killed. The `enforced` line on stderr does.
 - `scripts/smoke.sh` does not pass `--enforce`. It checks observation only.
 
