@@ -26,7 +26,7 @@ use asprey_common::{
     KIND_OPEN, MAX_DENY_COMPONENTS, MAX_DENY_INODES, MAX_TRACKED, MOUNT_MNT_OFF,
     MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF, PATH_DENTRY_OFF, PATH_MNT_OFF, QSTR_NAME_OFF,
     RING_BUF_BYTES, SB_S_DEV_OFF, SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF, TASK_TGID_OFF,
-    TrackedProc, VFSMOUNT_ROOT_OFF,
+    TrackedProc, VFSMOUNT_ROOT_OFF, membership_denies,
 };
 use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{
@@ -210,9 +210,18 @@ pub fn tp_fork(ctx: TracePointContext) -> u32 {
         root_tgid: info.root_tgid,
         ppid: parent_tgid,
         starttime: 0,
+        degraded: 0,
+        _pad: [0; 7],
     };
     if PROC_STATE.insert(&child_pid, &child, 0).is_err() {
         bump(Stat::MapFull);
+        mark_degraded(parent_tid);
+        if parent_tid != parent_tgid {
+            mark_degraded(parent_tgid);
+        }
+        if info.root_tgid != 0 && info.root_tgid != parent_tid && info.root_tgid != parent_tgid {
+            mark_degraded(info.root_tgid);
+        }
     }
 
     let mut event = Event::new();
@@ -223,6 +232,17 @@ pub fn tp_fork(ctx: TracePointContext) -> u32 {
     event.aux = parent_tid;
     emit(&event);
     0
+}
+
+// A failed insert does not create a key for the child. The bit denies the
+// root that is already tracked. That child stays untracked, and an untracked
+// caller is still allowed, until a later scan inserts it.
+fn mark_degraded(key: u32) {
+    let Some(mut info) = unsafe { PROC_STATE.get(&key) }.copied() else {
+        return;
+    };
+    info.degraded = 1;
+    let _ = PROC_STATE.insert(&key, &info, 0);
 }
 
 #[tracepoint]
@@ -375,8 +395,18 @@ fn prior_or_untracked(prior: i64) -> Option<i32> {
         }
         return Some(0);
     }
-    if tracked_for_current().is_none() {
+    let Some(info) = tracked_for_current() else {
         return Some(0);
+    };
+    let root_degraded = if info.root_tgid != 0 {
+        unsafe { PROC_STATE.get(&info.root_tgid) }
+            .map(|root| root.degraded)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    if membership_denies(info.degraded, root_degraded) {
+        return Some(enoent());
     }
     None
 }

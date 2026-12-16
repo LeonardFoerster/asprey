@@ -144,6 +144,15 @@ pub struct TrackedProc {
     /// `/proc/<pid>/stat` starttime. Zero until userspace fills it in.
     /// Used to detect pid reuse.
     pub starttime: u64,
+    /// Non-zero means this root lost a child insert. Hooks deny the root.
+    pub degraded: u8,
+    pub _pad: [u8; 7],
+}
+
+/// True when this task or its root lost a child insert.
+/// Either non-zero byte denies. Both zero allows.
+pub const fn membership_denies(own_degraded: u8, root_degraded: u8) -> bool {
+    own_degraded != 0 || root_degraded != 0
 }
 
 /// Per-CPU counters. Userspace sums them.
@@ -182,8 +191,9 @@ const _: () = assert!(core::mem::size_of::<Event>() == 256);
 const _: () = assert!(core::mem::align_of::<Event>() == 8);
 const _: () = assert!(core::mem::offset_of!(Event, comm) == 40);
 const _: () = assert!(core::mem::offset_of!(Event, target) == 56);
-const _: () = assert!(core::mem::size_of::<TrackedProc>() == 16);
+const _: () = assert!(core::mem::size_of::<TrackedProc>() == 24);
 const _: () = assert!(core::mem::align_of::<TrackedProc>() == 8);
+const _: () = assert!(core::mem::offset_of!(TrackedProc, degraded) == 16);
 const _: () = assert!(core::mem::size_of::<Counters>() == 32);
 const _: () = assert!(core::mem::size_of::<StealthConfig>() == 24);
 const _: () = assert!(core::mem::size_of::<[u8; DENY_KEY_LEN]>() == 32);

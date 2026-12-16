@@ -55,7 +55,7 @@ asprey       →  asprey-common, asprey-core, aya, libc, clap
 
 `asprey-common` does not depend on the other crates. `asprey-core` does not depend on `aya`, the daemon, or the probes. The daemon does not reach into private `asprey-core` modules. Probes do not call userspace policy.
 
-`TRACKED` (thread id → `{root_tgid, ppid, starttime}`) is the attribution source. `ProcTree` exists so a line can show `pid:comm/pid:comm`. The kernel map decides whether a task is followed. The userspace tree explains lineage.
+`TRACKED` (thread id → `{root_tgid, ppid, starttime, degraded}`) is the attribution source. `ProcTree` exists so a line can show `pid:comm/pid:comm`. The kernel map decides whether a task is followed. The userspace tree explains lineage.
 
 ## Where a change goes
 
@@ -92,7 +92,7 @@ Do not add a trait for every type. `discover` already takes a `proc_root: &Path`
 
 ## Kernel path
 
-Every open, exec, connect, fork, and exit on the machine enters a probe. On a miss the probe returns. It does not copy user memory, write the ring, run policy, log, allocate, or signal. Fork and the syscall probes look up the current thread id and, when that misses and the thread is not the leader, the thread-group id. Exit looks up only the exiting tid.
+Every open, exec, connect, fork, and exit on the machine enters a probe. On a miss the probe returns. It does not copy user memory, write the ring, run policy, log, allocate, or signal. Fork and the syscall probes look up the current thread id and, when that misses and the thread is not the leader, the thread-group id. Exit looks up only the exiting tid. A non-zero `degraded` denies every LSM hook for that task and for a task whose `root_tgid` entry is degraded, with `ENOENT`. An untracked task is allowed. The leader fallback stays.
 
 Copy user memory only after the lookup hits. Paths are at most `TARGET_LEN` (200). `sockaddr` is 16 bytes (`AF_INET`), 28 (`AF_INET6`), or 64 (`AF_UNIX`). A failed path read emits no event and does not increment `dropped`. Connect still emits when the family read succeeded and the rest of the copy failed. Userspace then formats `af0`, because the family was stored in `flags` and `target` stayed zero. Exit does not fall back to the leader. Only that tid is removed.
 
@@ -109,7 +109,7 @@ All types in `asprey-common` are `repr(C)`, have no pointers, and have no paddin
 | Item | Value |
 | --- | --- |
 | `Event` | 256 bytes, align 8. `comm` at offset 40, `target` at offset 56 |
-| `TrackedProc` | 16 bytes: `root_tgid`, `ppid`, `starttime` |
+| `TrackedProc` | 24 bytes, align 8: `root_tgid`, `ppid`, `starttime`, `degraded` at offset 16, `_pad` |
 | `Counters` | 32 bytes: `emitted`, `dropped`, `map_full`, `walk_cap` |
 | `COMM_LEN` | 16, including the trailing NUL |
 | `TARGET_LEN` | 200, so one event fits in the 512-byte eBPF stack |
@@ -163,8 +163,8 @@ Break these only on purpose, and update the test and the docs.
 
 - `--pid`, `--name`, `--cgroup`, and `--auto` are OR'd. `--name` is an exact match on trimmed `comm` or the executable basename. `--cgroup` is a substring. `--auto` adds the catalog: `claude` (not a version leaf), `agy`, `codex`, `grok` or an exe basename prefix `grok-`, and `cursor` or `cursor-agent`. Comm `agent`, `node`, and `python` do not match. `--auto` is off unless set.
 - The parent walk stops at 32 steps. The daemon's own pid is omitted from the scan and is never a root. A walk may pass through it.
-- Fork inserts `{ root_tgid, ppid: parent tgid, starttime: 0 }`. Starttime 0 is filled in on the next scan. It is not pid reuse. The stamp keeps `root_tgid` and `ppid`, including when the proc starttime is 0.
-- A changed non-zero starttime removes the key and discards the userspace node. That is pid reuse. A task directory that is present but cannot be read leaves the key. A seed starttime of 0 still replaces a non-zero map value. An equal non-zero starttime does not rewrite `ppid` or `root_tgid`. On a stamp from a seed, `ppid` stays the map value, and `root_tgid` is copied from the seed only when the map value is 0.
+- Fork inserts `{ root_tgid, ppid: parent tgid, starttime: 0, degraded: 0 }`. Starttime 0 is filled in on the next scan. It is not pid reuse. The stamp keeps `root_tgid`, `ppid`, and `degraded`, including when the proc starttime is 0. A fresh seed and a starttime replace write `degraded: 0`.
+- A changed non-zero starttime removes the key and discards the userspace node. That is pid reuse. A task directory that is present but cannot be read leaves the key. A seed starttime of 0 still replaces a non-zero map value. An equal non-zero starttime does not rewrite `ppid`, `root_tgid`, or `degraded`. On a stamp from a seed, `ppid` and `degraded` stay the map value, and `root_tgid` is copied from the seed only when the map value is 0.
 - `task_dir` tries `/proc/<tid>` first, then `/proc/<ppid>/task/<tid>`. The stored `ppid` is the parent tgid.
 - A new life is `died_ns != 0` and `ts_ns > died_ns`. Timestamp 0 never resurrects a pid.
 - An exit is ignored only when the node is alive, `born_ns` and `ts_ns` are both non-zero, and `ts_ns` is older than `born_ns`. An exit timestamp of 0 still marks a live node dead and does not overwrite `died_ns`.
@@ -327,7 +327,7 @@ Leave these in place unless the task names them.
 - Pids are the daemon's pid namespace. Container pids are not translated.
 - A child re-parented before attach is attributed only if some still-living ancestor matches the selector.
 - When the leader's map key is removed, threads that never received their own key stop matching, and their exit was never emitted.
-- A failed `TRACKED` insert still emits the fork event, but that child has no key of its own. Insert flags are `0`, so a colliding key is replaced and its starttime is cleared to 0.
+- A failed `TRACKED` insert still emits the fork event, but that child has no key of its own. The tracked parent tid, its tgid when that differs, and a distinct non-zero `root_tgid` are marked `degraded`. The child stays untracked, and an untracked task is allowed, until a later scan. Insert flags are `0`, so a colliding key is replaced and its starttime is cleared to 0.
 - `dropped` means a ring write failed. A failed path read is silent and is not counted as `dropped`.
 - Exec is `sys_enter`, not `sched_process_exec`. The record includes a failed exec.
 - Paths are the syscall string. Unix paths longer than 62 bytes and file paths longer than 199 bytes are truncated. DNS names are not recovered.

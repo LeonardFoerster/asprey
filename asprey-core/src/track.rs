@@ -24,6 +24,7 @@ pub struct TrackEdit {
     pub root_tgid: u32,
     pub ppid: u32,
     pub starttime: u64,
+    pub degraded: u8,
 }
 
 impl From<TrackedProc> for TrackEdit {
@@ -32,6 +33,7 @@ impl From<TrackedProc> for TrackEdit {
             root_tgid: value.root_tgid,
             ppid: value.ppid,
             starttime: value.starttime,
+            degraded: value.degraded,
         }
     }
 }
@@ -42,6 +44,8 @@ impl From<TrackEdit> for TrackedProc {
             root_tgid: edit.root_tgid,
             ppid: edit.ppid,
             starttime: edit.starttime,
+            degraded: edit.degraded,
+            _pad: [0; 7],
         }
     }
 }
@@ -138,6 +142,7 @@ fn seed_to_edit(seed: &TrackedSeed) -> TrackEdit {
         root_tgid: seed.root_pid,
         ppid: seed.ppid,
         starttime: seed.starttime,
+        degraded: 0,
     }
 }
 
@@ -150,6 +155,8 @@ mod tests {
             root_tgid,
             ppid,
             starttime,
+            degraded: 0,
+            _pad: [0; 7],
         }
     }
 
@@ -158,6 +165,7 @@ mod tests {
             root_tgid,
             ppid,
             starttime,
+            degraded: 0,
         }
     }
 
@@ -297,6 +305,32 @@ mod tests {
                     discard: true,
                 }
             );
+        }
+    }
+
+    #[test]
+    fn membership_denies_a_degraded_root_and_allows_unrelated() {
+        assert!(!asprey_common::membership_denies(0, 0));
+        assert!(asprey_common::membership_denies(1, 0));
+        assert!(asprey_common::membership_denies(0, 1));
+    }
+
+    #[test]
+    fn stamp_keeps_degraded_and_a_fresh_seed_clears_it() {
+        let mut existing = tracked(7, 3, 0);
+        existing.degraded = 1;
+        let plan = plan_reconcile(existing, ProcSnapshot::Live { starttime: 9 });
+        match plan {
+            ReconcilePlan::Stamp(edit) => {
+                assert_eq!(edit.starttime, 9);
+                assert_eq!(edit.degraded, 1);
+            }
+            other => panic!("expected stamp, got {other:?}"),
+        }
+        let fresh = plan_sync_seed(None, &seed(3, 7, 9));
+        match fresh.edit {
+            SeedEdit::Write(edit) => assert_eq!(edit.degraded, 0),
+            SeedEdit::Unchanged => panic!("expected a fresh insert"),
         }
     }
 }
