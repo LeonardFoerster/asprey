@@ -30,9 +30,10 @@ use asprey_core::{
     format_denied_line, format_detection_line, format_enforced_fallback_line, format_enforced_line,
     format_identity_line, gnu_build_id, include_known_agents, install_boot_file, installed_agents,
     interpret, known_agent_ids, list_briefs_for, load_boot_config, merge_installed,
-    open_private_event_log, parse_agents, parse_proc_stat, plan_reconcile, plan_sync_seed,
-    read_cwd, read_info_with, read_install_entries, record_component_match, resolve, resolve_event,
-    seed_agents, select_tree, task_dir, to_json_line, validate_trace_formats,
+    open_private_event_log, parse_agents, parse_proc_stat, plan_pin_candidates, plan_reconcile,
+    plan_sync_seed, read_cwd, read_info_with, read_install_entries, record_component_match,
+    resolve, resolve_event, seed_agents, select_pins, select_tree, task_dir, to_json_line,
+    validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -390,9 +391,14 @@ fn main() -> anyhow::Result<()> {
     let mut probe = load::load(!deny_names.is_empty() || env_prefix)?;
     load::set_env_prefix_deny(&mut probe, env_prefix)?;
     let path_rules = load::fill_deny(&mut probe, &deny_names)?;
-    let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let inode_paths = load::collect_deny_inode_paths(&deny_names, home_dir.as_deref());
-    let inode_rules = load::fill_inodes(&mut probe, &inode_paths)?;
+    let home = std::env::var("HOME").ok();
+    let report = prepare_pin_report(home.as_deref(), &deny_names, &policy);
+    if report.missing_required {
+        anyhow::bail!("required deny inode was not pinned. Refusing to attach");
+    }
+    let fill = load::fill_inodes(&mut probe, &report)?;
+    log_inode_fill(&fill);
+    let mut last_inodes = (fill.inserted, fill.skipped, fill.dropped);
     let our_pid = process::id();
     load::set_stealth_pid(&mut probe, our_pid)?;
     let mut tree = ProcTree::new();
@@ -437,7 +443,7 @@ fn main() -> anyhow::Result<()> {
             env!("ASPREY_GIT_DESCRIBE"),
             &boot_sha256,
             path_rules,
-            inode_rules,
+            fill.inserted,
         )
     );
     log::info!("attached; watching for agent activity");
@@ -662,6 +668,14 @@ fn main() -> anyhow::Result<()> {
 
         if Instant::now() >= next_discover {
             sync_targets(&mut probe, &mut tree, proc_root, &selector, our_pid)?;
+            // New inode of a replaced file. Do not delete the old key.
+            refresh_inode_pins(
+                &mut probe,
+                home.as_deref(),
+                &deny_names,
+                &policy,
+                &mut last_inodes,
+            );
             next_discover = Instant::now() + discover_every;
             board_dirty = true;
         }
@@ -784,6 +798,56 @@ fn emit_mode_name(mode: EmitMode) -> &'static str {
         EmitMode::Default => "default",
         EmitMode::All => "all",
         EmitMode::AlertsOnly => "alerts-only",
+    }
+}
+
+fn prepare_pin_report(
+    home: Option<&str>,
+    deny_names: &[String],
+    policy: &Policy,
+) -> asprey_core::PinReport {
+    let candidates = plan_pin_candidates(
+        home,
+        deny_names,
+        &policy.sensitive_suffixes,
+        &policy.sensitive_component_paths,
+    );
+    let expanded = load::expand_pin_dirs(&candidates);
+    let present = load::present_pins(&expanded);
+    let present_refs: Vec<&str> = present.iter().map(String::as_str).collect();
+    select_pins(&expanded, &present_refs)
+}
+
+fn log_inode_fill(fill: &load::InodeFill) {
+    log::info!(
+        "inodes inserted={} skipped={} dropped={} sha256={}",
+        fill.inserted,
+        fill.skipped,
+        fill.dropped,
+        fill.sha256
+    );
+}
+
+fn refresh_inode_pins(
+    probe: &mut Probe,
+    home: Option<&str>,
+    deny_names: &[String],
+    policy: &Policy,
+    last: &mut (usize, usize, usize),
+) {
+    let report = prepare_pin_report(home, deny_names, policy);
+    if report.missing_required {
+        log::error!("inode pin required path missing");
+    }
+    match load::fill_inodes(probe, &report) {
+        Ok(fill) => {
+            let counts = (fill.inserted, fill.skipped, fill.dropped);
+            if counts != *last {
+                log_inode_fill(&fill);
+                *last = counts;
+            }
+        }
+        Err(_) => log::error!("inode insert failed"),
     }
 }
 

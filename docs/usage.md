@@ -204,7 +204,11 @@ Edit `/etc/asprey` from an untracked shell. A tracked process receives `ENOENT` 
 identity build_id=<40 hex digits or unknown> git=<describe> boot_sha256=<64 hex digits or none> path_rules=<n> inode_rules=<n>
 ```
 
-That line is stderr only. It is not a JSON field, and it does not include a path. `build_id` is the GNU build id of `/proc/self/exe`. A binary with no such note logs `build_id=unknown` and still attaches. `git` is `git describe --tags --always --dirty`, embedded at build time, with whitespace turned into `_`. A describe that fails embeds `unknown`. `boot_sha256` is the SHA-256 of the boot text that was parsed. A selector-flag run did not parse a file and logs `boot_sha256=none`. A missing `/etc/asprey/config.yml` hashes the compiled example. `path_rules` and `inode_rules` count successful inserts into the deny maps.
+That line is stderr only. It is not a JSON field, and it does not include a path. `build_id` is the GNU build id of `/proc/self/exe`. A binary with no such note logs `build_id=unknown` and still attaches. `git` is `git describe --tags --always --dirty`, embedded at build time, with whitespace turned into `_`. A describe that fails embeds `unknown`. `boot_sha256` is the SHA-256 of the boot text that was parsed. A selector-flag run did not parse a file and logs `boot_sha256=none`. A missing `/etc/asprey/config.yml` hashes the compiled example. `path_rules` and `inode_rules` count successful inserts into the deny maps at startup. A later refresh is not copied into that line.
+
+Startup also logs `inodes inserted=<n> skipped=<n> dropped=<n> sha256=<64 hex digits>`. That line has no path. `sha256` is the selected pin list, paths joined by newlines. The same line is logged again on a later discover scan only when `inserted`, `skipped`, or `dropped` changes. The map is not cleared. A replaced file's previous inode stays pinned until restart. The cap is 1,024. Explicit paths are kept ahead of one level of directory children.
+
+When `HOME` is set and `.ssh` is a deny name, `HOME/.ssh` must exist or the process refuses to attach: `required deny inode was not pinned. Refusing to attach`. Create that directory, or remove `.ssh` from `sensitive_components`, before expecting the unit to start. A missing `/etc/shadow` is a skip, not a refused attach. On a later scan a missing required path logs `inode pin required path missing` and the process stays up. An insert error on that scan logs `inode insert failed` and the process stays up. Neither line contains a path.
 
 ## Examples
 

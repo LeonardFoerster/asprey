@@ -7,7 +7,9 @@
 //! program's `load` is called.
 
 use asprey_common::{Counters, DENY_KEY_LEN, InodeKey, StealthConfig, TrackedProc};
-use asprey_core::{validate_deny_layout, validate_extended_layout};
+use asprey_core::{
+    PinCandidate, PinReport, pin_list_sha256, validate_deny_layout, validate_extended_layout,
+};
 use aya::Ebpf;
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, RingBuf};
 use aya::programs::{Lsm, TracePoint};
@@ -264,13 +266,26 @@ pub fn fill_deny(probe: &mut Probe, names: &[String]) -> anyhow::Result<usize> {
     Ok(inserted)
 }
 
-/// Insert `(s_dev, i_ino)` keys for existing protected paths so
-/// `open_by_handle_at` and bind mounts cannot bypass `PATH_RULES`.
-pub fn fill_inodes(probe: &mut Probe, paths: &[std::path::PathBuf]) -> anyhow::Result<usize> {
+/// Result of one `INODE_RULES` fill. The map is not cleared.
+pub struct InodeFill {
+    pub inserted: usize,
+    pub skipped: usize,
+    pub dropped: usize,
+    pub sha256: String,
+}
+
+/// Insert `(s_dev, i_ino)` for each path in `report.insert`. A metadata miss
+/// is a race after `present_pins` and counts as a skip. Insert flag stays `0`.
+/// An insert error returns here and does not name the path. The caller refuses
+/// to attach on startup. A refresh logs and keeps running. Old keys stay, so a
+/// replaced file's previous inode remains denied until restart.
+pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<InodeFill> {
     use std::os::unix::fs::MetadataExt;
     let mut inserted = 0usize;
-    for path in paths {
+    let mut skipped = report.skipped;
+    for path in &report.insert {
         let Ok(meta) = std::fs::metadata(path) else {
+            skipped += 1;
             continue;
         };
         let dev = meta.dev();
@@ -282,54 +297,65 @@ pub fn fill_inodes(probe: &mut Probe, paths: &[std::path::PathBuf]) -> anyhow::R
             _pad: 0,
             ino: meta.ino(),
         };
-        probe.inodes.insert(key, 1u8, 0).map_err(|err| {
-            anyhow::anyhow!(
-                "insert deny inode for `{}`: {err}. Refusing to attach",
-                path.display()
-            )
-        })?;
+        probe
+            .inodes
+            .insert(key, 1u8, 0)
+            .map_err(|err| anyhow::anyhow!("insert deny inode: {err}. Refusing to attach"))?;
         inserted += 1;
     }
-    Ok(inserted)
+    Ok(InodeFill {
+        inserted,
+        skipped,
+        dropped: report.dropped,
+        sha256: pin_list_sha256(&report.insert),
+    })
 }
 
-/// Resolve existing files/directories matching `deny_names` (plus stealth
-/// Asprey paths) so `INODE_RULES` covers `open_by_handle_at` and bind mounts.
-pub fn collect_deny_inode_paths(
-    deny_names: &[String],
-    home: Option<&std::path::Path>,
-) -> Vec<std::path::PathBuf> {
-    let mut paths = vec![
-        std::path::PathBuf::from("/etc/asprey"),
-        std::path::PathBuf::from("/var/log/asprey"),
-    ];
-    if deny_names.is_empty() {
-        return paths;
-    }
-    paths.push(std::path::PathBuf::from("/etc/ld.so.preload"));
-    let mut bases = vec![
-        std::path::PathBuf::from("/etc"),
-        std::path::PathBuf::from("/root"),
-    ];
-    if let Some(home) = home {
-        bases.push(home.to_path_buf());
-    }
-    for name in deny_names {
-        for base in &bases {
-            let candidate = base.join(name);
-            if candidate.exists() {
-                if candidate.is_dir() {
-                    if let Ok(entries) = std::fs::read_dir(&candidate) {
-                        for entry in entries.flatten() {
-                            paths.push(entry.path());
-                        }
-                    }
-                }
-                paths.push(candidate);
+/// Copy the planned paths, then append one level of children of directories.
+/// A child is not required and is not walked. A path already in the list is
+/// not appended again. Explicit paths stay ahead of that tail.
+pub fn expand_pin_dirs(candidates: &[PinCandidate]) -> Vec<PinCandidate> {
+    let mut expanded = candidates.to_vec();
+    let mut seen: std::collections::HashSet<String> = candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect();
+    for candidate in candidates {
+        let path = std::path::Path::new(&candidate.path);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let child_path = entry.path();
+            let Some(child) = child_path.to_str() else {
+                continue;
+            };
+            let owned = child.to_string();
+            if !seen.insert(owned.clone()) {
+                continue;
             }
+            expanded.push(PinCandidate {
+                path: owned,
+                required: false,
+            });
         }
     }
-    paths
+    expanded
+}
+
+/// Paths whose `metadata` succeeds, in candidate order.
+pub fn present_pins(candidates: &[PinCandidate]) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|candidate| std::fs::metadata(&candidate.path).is_ok())
+        .map(|candidate| candidate.path.clone())
+        .collect()
 }
 
 fn require_bpf_lsm() -> anyhow::Result<()> {

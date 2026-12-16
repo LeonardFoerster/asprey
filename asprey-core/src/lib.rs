@@ -1,6 +1,6 @@
 //! Userspace logic that does not need a kernel. Policy, component rules, the
-//! process tree, `/proc` discovery, track-map plans, and event decoding live
-//! here so they can be tested without `CAP_BPF`.
+//! process tree, `/proc` discovery, track-map plans, inode pin plans, and event
+//! decoding live here so they can be tested without `CAP_BPF`.
 
 mod agents;
 mod board;
@@ -12,6 +12,7 @@ mod enforce;
 mod identity;
 mod layout;
 mod observe;
+mod pins;
 mod policy;
 mod proctree;
 mod report;
@@ -48,6 +49,7 @@ pub use layout::{validate_deny_layout, validate_extended_layout, validate_trace_
 pub use observe::{
     EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
 };
+pub use pins::{PinCandidate, PinReport, pin_list_sha256, plan_pin_candidates, select_pins};
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,
     Alert, DetectionHit, Policy, Severity, alerts_include_medium,
