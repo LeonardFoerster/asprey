@@ -306,7 +306,7 @@ Non-TTY runs (pipes, redirects, journald) remain non-interactive plain `env_logg
 
 ## Enforcement
 
-JSON stays `"v": 2` and gains no field for the kill or the denial. A component match is still `sensitive_path`.
+JSON is `"v": 3`. `enforced` is `""`, `kill`, or `skipped`. An empty string means the action was not `kill`. Readers of `"v": 2` lines will not see the field. The skip reason stays on stderr. A denial stays on the stderr `denied` line, and `enforced` is `""` for that event. A component match is still `sensitive_path`.
 
 A boot file may list `rules` or `actions`. A `rules` entry is `path` and `action`. `path` is one whole component, at most 31 bytes, with no slash. `action` is `deny`, `kill`, or `log`. `deny` beats `kill`, and `kill` beats `log`. Unknown keys, an unknown action, a duplicate path, an empty path, `.`, `..`, a slash, or a name longer than 31 bytes refuse to attach. The list holds at most 64 entries. The shipped file omits `rules` and sets `actions`: `sensitive_components` is `deny` for `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, and `.secrets`. `sensitive_component_prefixes` and `sensitive_basenames` are `deny`. Every other class is `log`. `kill` is not used for files. Its `files` list denies `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `kubeconfig`, and `service-account.json`. `credentials`, `secrets.json`, and the other basenames are exact `PATH_RULES` keys. A directory of that name is denied too. `.env` and `.env.local` are denied in the kernel when this file is the run. `.envrc` is denied because it is a basename, not because it is the prefix. `/etc/shadow`, `/etc/sudoers`, and `.config/gh` are `log` on the class. The inode pin fails those opens. `SIGKILL` is not that control. `unexpected_exec`, `metadata_endpoint`, and `unusual_connect` stay `log`. Case-sensitive names miss `SSH` and `.Env`. The userspace matcher does not canonicalize. The dentry walk is the kernel object. `kill` remains legal on a custom `rules` entry and on a `files` path. The shipped file does not use it. `SIGKILL` does not fail the syscall that already entered, and it ends stealth for that process.
 
@@ -335,7 +335,7 @@ The daemon calls `kill(pid, SIGKILL)` on the thread-group id in the event (`pid`
 | `metadata_endpoint`, `unexpected_exec`, or `unusual_connect` | no |
 | fork, exit, and ordinary opens | no |
 
-The path lists are the same ones `Policy::alerts` already uses. `--policy` replaces them. On an `actions` run the class action is the decision for that list, and `--enforce` does not override it. `--alerts-only` does not turn the kill off. Tree updates for that event are logged first. A successful kill then writes the `enforced` line, and after that the normal `detection` line. The JSON line is still the observation.
+The path lists are the same ones `Policy::alerts` already uses. `--policy` replaces them. On an `actions` run the class action is the decision for that list, and `--enforce` does not override it. `--alerts-only` does not turn the kill off. Tree updates for that event are logged first. A successful kill then writes the `enforced` line, and after that the normal `detection` line. The JSON line is still the observation. `enforced` is `kill` when the signal is sent, `skipped` when it is not, and `""` when the action was not `kill`.
 
 On success, stderr gets a warn line:
 
@@ -373,7 +373,7 @@ Starttime comes from the `TRACKED` entry keyed by the thread-group id. Starttime
 - The signal is sent when the ring record is read. The open, exec, or connect has usually already finished. The process is stopped. The syscall is not undone.
 - Enforcement sees the same syscall string as detection. A symlink, `..`, a directory file descriptor, a truncated path, or an abstract unix socket that does not match the lists is not killed. A read of a file that is already open is not an event.
 - Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. The `/proc` compare still runs when the stored starttime is non-zero. The `/proc` read and the `kill` are separate calls, so a pid can still be reused after that check passes.
-- The JSON line does not say the process was killed. The `enforced` line on stderr does.
+- The JSON line records `enforced` as `kill` or `skipped`. It does not record the skip reason. The stderr `enforced` line does.
 - `scripts/smoke.sh` does not pass `--enforce`. It checks observation only.
 
 ### Manual check
@@ -406,7 +406,7 @@ sudo ./target/release/asprey --pid "$pid" --enforce --status \
   --log-file /tmp/asprey-enforce.json --stats-ms 0
 ```
 
-From another shell, `touch /tmp/asprey-enforce/go`. Expect the python process to die. Stderr should contain `enforced action=kill signal=KILL` and a `detection` line whose `alerts` include `sensitive_path`. The JSON line is an `open` with that alert and no enforcement field. The status row should show `BLOCKED` and `blocked access to`. Stop the daemon with Ctrl-C.
+From another shell, `touch /tmp/asprey-enforce/go`. Expect the python process to die. Stderr should contain `enforced action=kill signal=KILL` and a `detection` line whose `alerts` include `sensitive_path`. The JSON line is an `open` with that alert. `enforced` is `kill` when the signal is sent, `skipped` when it is not, and `""` when the action was not `kill`. The status row should show `BLOCKED` and `blocked access to`. Stop the daemon with Ctrl-C.
 
 Repeat without `--enforce`. The process should still be alive after the open, the stderr should have `detection` and no `enforced` line, and `--status` should show `ALERT` rather than `BLOCKED`.
 
@@ -536,19 +536,20 @@ The frame does not add a search box, a second input loop, or a status phase of i
 
 Each card is one selector root that still has a live task. Two roots with the same comm show the pid on the name. The count is live descendants. A dead root with a live child stays. The second line holds a deny (`EPERM`), a successful kill (`KILL`), or an alert for `--status-hold-ms` (the floor is 200 ms, and the usual value is 5 seconds). That hold uses a strict less-than, the same comparison as the status row. A deny or a kill stays up until the hold ends, and a later alert does not replace it. A later deny or kill replaces the text and restarts the hold. After the hold, the line is the latest exec. An agent with neither shows `quiet`. An ordinary open does not move the line. The `❯` sits on the agent whose line last changed, and the detail under the cards is that agent: process, path, result, and pid. A path under `HOME` is shortened with `~/`. When more cards than rows fit, a deny, a kill, or an alert is drawn first, then the agents that most recently ran a command. An empty tree says `no agent tracked`. Empty rows fill the rest of the panel so the footer sits on the last line. Every event is still in the JSON stream and the operations log. The bar under the wordmark is the only animation. It moves while `--status` is watching, alert, or blocked, and while a newer terminal row is not the quiet `attached` line. Idle, and that quiet line alone, leave the ramp still. The tick is 80 ms and repaints that one line. It does not change the ring poll.
 
-Color follows stderr, `RUST_LOG_STYLE`, and `NO_COLOR`. A pipe is plain. Truecolor (`COLORTERM=truecolor` or `24bit`) draws the lavender ramp. A terminal without it gets the same layout in the 16-color green, yellow, and red already used for tones, with dim borders. JSON `"v"` stays 2. Smoke redirects stderr, so it does not show this frame.
+Color follows stderr, `RUST_LOG_STYLE`, and `NO_COLOR`. A pipe is plain. Truecolor (`COLORTERM=truecolor` or `24bit`) draws the lavender ramp. A terminal without it gets the same layout in the 16-color green, yellow, and red already used for tones, with dim borders. JSON `"v"` is 3. Smoke redirects stderr, so it does not show this frame.
 
 ### JSON line
 
-`v` is the schema version. It is `2`. `kind` and `action` are the same word.
+`v` is the schema version. It is `3`. `enforced` is `""`, `kill`, or `skipped`. An empty string means the action was not `kill`. Readers of `"v": 2` lines will not see the field. `kind` and `action` are the same word.
 
 ```json
-{"v":2,"ts_ns":0,"kind":"open","action":"open","pid":11,"tid":11,"ppid":10,"root_pid":10,"uid":1000,"comm":"bash","target":"/home/a/.ssh/config","access":"read","flags":0,"aux":0,"interest":"high","severity":"high","alerts":["sensitive_path"],"ancestors":"10:claude/11:bash"}
+{"v":3,"enforced":"","ts_ns":0,"kind":"open","action":"open","pid":11,"tid":11,"ppid":10,"root_pid":10,"uid":1000,"comm":"bash","target":"/home/a/.ssh/config","access":"read","flags":0,"aux":0,"interest":"high","severity":"high","alerts":["sensitive_path"],"ancestors":"10:claude/11:bash"}
 ```
 
 | Field | JSON type | Meaning |
 | --- | --- | --- |
-| `v` | number | Schema version. `2`. |
+| `v` | number | Schema version. `3`. |
+| `enforced` | string | `""` when the action was not `kill`, `kill` when `terminate_group` returned `Ok`, `skipped` when it returned `Err`. The skip reason is not on this line. |
 | `ts_ns` | number | `bpf_ktime_get_ns` at the probe. Monotonic, not wall clock. |
 | `kind`, `action` | string | `fork`, `exec`, `exit`, `open`, `connect`, or `other`. |
 | `pid` | number | Thread-group id, except a fork, where it is the new kernel pid (thread id). |

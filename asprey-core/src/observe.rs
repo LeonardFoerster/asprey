@@ -125,9 +125,10 @@ pub fn record_component_match(observation: &mut Observation) {
     observation.emit = true;
 }
 
-pub fn to_json_line(event: &Event, observation: &Observation) -> String {
+pub fn to_json_line(event: &Event, observation: &Observation, enforced: &str) -> String {
     serde_json::json!({
-        "v": 2,
+        "v": 3,
+        "enforced": enforced,
         "ts_ns": event.ts_ns,
         "kind": kind_name(event.kind),
         "action": kind_name(event.kind),
@@ -233,10 +234,10 @@ mod tests {
         assert_eq!(observation.access, "read");
         assert!(observation.emit);
         assert_eq!(observation.ancestors, "10:claude/11:bash");
-        let line = to_json_line(&event, &observation);
+        let line = to_json_line(&event, &observation, "");
         assert!(line.contains("\"kind\":\"open\""));
         assert!(line.contains("\"action\":\"open\""));
-        assert!(line.contains("\"v\":2"));
+        assert!(line.contains("\"v\":3"));
         assert!(line.contains("sensitive_path"));
         assert!(line.contains("\"severity\":\"high\""));
     }
@@ -389,5 +390,26 @@ mod tests {
         assert_eq!(kind_name(KIND_OPEN), "open");
         assert_eq!(kind_name(KIND_CONNECT), "connect");
         assert_eq!(kind_name(0), "other");
+    }
+
+    #[test]
+    fn json_line_records_kill_and_skip() {
+        let event = Event::new();
+        let observation = Observation {
+            emit: true,
+            alerts: Vec::new(),
+            severity: None,
+            interest: crate::INTEREST_NOISE,
+            access: "",
+            ancestors: String::new(),
+            comm: "bash".to_string(),
+            target: String::new(),
+            updates: Vec::new(),
+        };
+        let killed = to_json_line(&event, &observation, "kill");
+        let skipped = to_json_line(&event, &observation, "skipped");
+        assert!(killed.contains("\"v\":3"));
+        assert!(killed.contains("\"enforced\":\"kill\""));
+        assert!(skipped.contains("\"enforced\":\"skipped\""));
     }
 }

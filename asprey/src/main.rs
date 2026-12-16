@@ -491,7 +491,7 @@ fn main() -> anyhow::Result<()> {
                 metrics.received = metrics.received.wrapping_add(1);
                 let mut observation = interpret(&mut tree, &policy, &event, emit_mode);
                 log_updates(&observation.updates);
-                // `deny` already returned EPERM from the LSM hook. `kill` is
+                // `deny` already returned ENOENT from the LSM hook. `kill` is
                 // applied here because the tracepoint cannot fail the syscall.
                 // With no `actions` map, only a rule whose action is `kill`
                 // signals, and a built-in sensitive path stays `log`. With
@@ -511,10 +511,12 @@ fn main() -> anyhow::Result<()> {
                     record_component_match(&mut observation);
                 }
                 let rule = rule_field(&decision.rule);
+                let mut enforced = "";
                 let blocked = match enforcement_action(decision.action) {
                     Some(EnforceAction::Terminate) => {
                         match terminate_group(&mut probe, proc_root, event.pid, our_pid) {
                             Ok(()) => {
+                                enforced = "kill";
                                 metrics.enforced = metrics.enforced.wrapping_add(1);
                                 log::warn!(
                                     "{}",
@@ -528,6 +530,7 @@ fn main() -> anyhow::Result<()> {
                                 true
                             }
                             Err(reason) => {
+                                enforced = "skipped";
                                 log::warn!(
                                     "{}",
                                     format_enforced_fallback_line(
@@ -631,7 +634,7 @@ fn main() -> anyhow::Result<()> {
                 if observation.emit {
                     metrics.logged = metrics.logged.wrapping_add(1);
                     if let Err(err) = output.write_line(
-                        &to_json_line(&event, &observation),
+                        &to_json_line(&event, &observation, enforced),
                         status.as_deref(),
                         &session,
                     ) {

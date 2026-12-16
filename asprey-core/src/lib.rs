@@ -168,7 +168,7 @@ mod tests {
     /// Flag run: no component rules, built-in lists, `enforce` on.
     fn finish(event: &Event, observation: &mut Observation, blocked: bool) -> Pipeline {
         let action = flag_run_action(event, observation);
-        let json = to_json_line(event, observation);
+        let json = to_json_line(event, observation, "");
         let phase = observe_phase(event, observation, blocked);
         Pipeline {
             alerts: observation.alerts.clone(),
@@ -229,15 +229,16 @@ mod tests {
         assert_ne!(killed.phase, StatusPhase::Alert);
         assert_eq!(alerted.phase, StatusPhase::Alert);
         assert_eq!(killed.json, alerted.json);
-        assert!(killed.json.contains("\"v\":2"));
+        assert!(killed.json.contains("\"v\":3"));
         let parsed: serde_json::Value = serde_json::from_str(&killed.json).unwrap();
-        assert_eq!(parsed["v"].as_u64(), Some(2));
+        assert_eq!(parsed["v"].as_u64(), Some(3));
+        assert_eq!(parsed["enforced"].as_str(), Some(""));
         assert!(
             parsed
                 .as_object()
                 .unwrap()
                 .keys()
-                .all(|key| !key.contains("enforce"))
+                .all(|key| key == "enforced" || !key.contains("enforce"))
         );
 
         let metadata = daemon_step(&connect_v4([169, 254, 169, 254], 80), false);

@@ -160,7 +160,7 @@ Break these only on purpose, and update the test and the docs.
 - `/proc/<pid>/stat` parsing starts after the last `)`, because `comm` may contain spaces and parentheses.
 - `format_sockaddr` emits `1.2.3.4:443`, `[2001::1]:80`, and `unix:/tmp/sock`.
 - `validate_trace_formats` accepts `child_pid` at offset 20 and rejects `child_pid` at offset 44.
-- The JSON object uses `"v": 2` and the field names in [usage.md](usage.md).
+- The JSON object uses `"v": 3`, including `enforced` (`""`, `kill`, or `skipped`), and the field names in [usage.md](usage.md). An empty string means the action was not `kill`. Readers of `"v": 2` lines will not see the field.
 - `Event` is 256 bytes. `comm` is at offset 40. `target` is at offset 56.
 
 ## Hot path and safety
