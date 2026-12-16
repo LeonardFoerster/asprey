@@ -51,10 +51,16 @@ const AF_INET6: u16 = 10;
 static PROC_STATE: HashMap<u32, TrackedProc> = HashMap::with_max_entries(MAX_TRACKED, 0);
 
 /// Component text plus a trailing NUL. Value `1` means deny. Kill and log
-/// components are not inserted.
+/// components are not inserted. `.env` is not a key; `PREFIX_ON` arms that
+/// prefix compare.
 #[map]
 static PATH_RULES: HashMap<[u8; DENY_KEY_LEN], u8> =
     HashMap::with_max_entries(MAX_DENY_COMPONENTS, 0);
+
+/// One byte. Value `1` compares a component against the `.env` prefix.
+/// Missing or `0` does not. Exact names stay in `PATH_RULES`.
+#[map]
+static PREFIX_ON: Array<u8> = Array::with_max_entries(1, 0);
 
 /// Inode `(s_dev, i_ino)` rules so `open_by_handle_at` and bind mounts
 /// cannot bypass component rules.
@@ -593,13 +599,14 @@ fn file_denied(file: *const u8) -> u8 {
 /// the unix path buffer. Walks both `d_parent` and `vfsmount` boundaries.
 #[inline(never)]
 fn path_denied(path: *const u8) -> u8 {
+    let env_prefix = prefix_env_armed();
     let Some(mut dentry) = read_ptr(path, PATH_DENTRY_OFF) else {
         return WALK_ALLOW;
     };
     let mut mnt = read_ptr(path, PATH_MNT_OFF);
     let mut steps = 0;
     while steps < WALK_MAX {
-        if name_denied(dentry) {
+        if name_denied(dentry, env_prefix) {
             return WALK_DENY;
         }
         if let Some(cur_mnt) = mnt {
@@ -639,7 +646,7 @@ fn path_denied(path: *const u8) -> u8 {
     }
 }
 
-fn name_denied(dentry: *const u8) -> bool {
+fn name_denied(dentry: *const u8, env_prefix: bool) -> bool {
     let Some(name_ptr) = read_ptr(dentry, DENTRY_NAME_OFF + QSTR_NAME_OFF) else {
         return false;
     };
@@ -658,10 +665,29 @@ fn name_denied(dentry: *const u8) -> bool {
     if deny_hit(&key) {
         return true;
     }
+    if env_prefix && env_component_denied(&buf, len) {
+        return true;
+    }
     if is_stealth_dentry(dentry, &buf, len) {
         return true;
     }
     false
+}
+
+/// `.env`, or `.env.` plus a suffix. `.envrc` has `buf[4] == b'r'`.
+/// `environment` does not start with `.env`. Longer than 31 bytes cannot match.
+fn env_component_denied(buf: &[u8], len: usize) -> bool {
+    if len < 4 || len > DENY_KEY_LEN - 1 {
+        return false;
+    }
+    if buf[0] != b'.' || buf[1] != b'e' || buf[2] != b'n' || buf[3] != b'v' {
+        return false;
+    }
+    len == 4 || buf[4] == b'.'
+}
+
+fn prefix_env_armed() -> bool {
+    PREFIX_ON.get(0).copied() == Some(1)
 }
 
 fn is_stealth_dentry(dentry: *const u8, buf: &[u8; DENY_KEY_LEN + 1], len: usize) -> bool {
@@ -674,7 +700,8 @@ fn is_stealth_dentry(dentry: *const u8, buf: &[u8; DENY_KEY_LEN + 1], len: usize
         && buf[5] == b'y'
     {
         if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
-            if parent != dentry && (dentry_name_is(parent, b"etc") || dentry_name_is(parent, b"log"))
+            if parent != dentry
+                && (dentry_name_is(parent, b"etc") || dentry_name_is(parent, b"log"))
             {
                 return true;
             }
@@ -765,7 +792,8 @@ struct UnixScan {
     max: u32,
     len: u32,
     denied: u8,
-    _pad: [u8; 7],
+    env_prefix: u8,
+    _pad: [u8; 6],
     path: [u8; UNIX_PATH_MAX as usize],
 }
 
@@ -775,6 +803,7 @@ const _: () = assert!(core::mem::offset_of!(UnixScan, name) == 0);
 const _: () = assert!(core::mem::offset_of!(UnixScan, max) == 32);
 const _: () = assert!(core::mem::offset_of!(UnixScan, len) == 36);
 const _: () = assert!(core::mem::offset_of!(UnixScan, denied) == 40);
+const _: () = assert!(core::mem::offset_of!(UnixScan, env_prefix) == 41);
 const _: () = assert!(core::mem::offset_of!(UnixScan, path) == 48);
 const _: () = assert!(DENY_KEY_LEN == 32);
 
@@ -800,12 +829,14 @@ fn unix_denied(addr: *const u8, addrlen: i32) -> bool {
     }
     // No `[0; N]` fill. That lowers to `memset`, which the verifier unrolls
     // once per callback state. `path` is filled by the probe read below.
+    let env_prefix = u8::from(prefix_env_armed());
     let mut raw = core::mem::MaybeUninit::<UnixScan>::uninit();
     let scan = raw.as_mut_ptr();
     unsafe {
         core::ptr::addr_of_mut!((*scan).max).write(max);
         core::ptr::addr_of_mut!((*scan).len).write(0);
         core::ptr::addr_of_mut!((*scan).denied).write(0);
+        core::ptr::addr_of_mut!((*scan).env_prefix).write(env_prefix);
         clear_name(core::ptr::addr_of_mut!((*scan).name).cast());
         let path = core::ptr::addr_of_mut!((*scan).path);
         // One copy of all 108 bytes. `unix_step` does not read past `max`.
@@ -845,6 +876,10 @@ fn unix_step(index: u64, ctx: *mut c_void) -> i64 {
             scan.denied = 1;
             return 1;
         }
+        if unix_env_prefix_denied(scan) {
+            scan.denied = 1;
+            return 1;
+        }
         clear_name(scan.name.as_mut_ptr());
         scan.len = 0;
         if byte == 0 {
@@ -858,10 +893,32 @@ fn unix_step(index: u64, ctx: *mut c_void) -> i64 {
         scan.denied = 1;
         return 1;
     }
+    if index + 1 >= u64::from(max) && unix_env_prefix_denied(scan) {
+        scan.denied = 1;
+        return 1;
+    }
     if index + 1 >= u64::from(max) {
         return 1;
     }
     0
+}
+
+/// `.env` or `.env.` on `scan.name`. Five fixed bytes, no walk of `scan.len`.
+/// A per-slot loop does not settle inside `bpf_loop`.
+#[inline(never)]
+fn unix_env_prefix_denied(scan: &UnixScan) -> bool {
+    if scan.env_prefix == 0 {
+        return false;
+    }
+    let len = scan.len;
+    if !(4..=31).contains(&len) {
+        return false;
+    }
+    let name = &scan.name;
+    if name[0] != b'.' || name[1] != b'e' || name[2] != b'n' || name[3] != b'v' {
+        return false;
+    }
+    len == 4 || name[4] == b'.'
 }
 
 /// A rule key holds at most 31 bytes. A longer component cannot match.

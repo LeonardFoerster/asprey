@@ -184,8 +184,9 @@ pub fn resolve_action(
 
 /// One action for each detection class.
 ///
-/// `deny` is valid on `sensitive_components` and `sensitive_basenames`.
-/// The other six classes are `kill` or `log`. `enforce` is not an input.
+/// `deny` is valid on `sensitive_components`, `sensitive_basenames`, and
+/// `sensitive_component_prefixes` when every prefix is `.env`. The other
+/// five classes are `kill` or `log`. `enforce` is not an input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DetectionActions {
     pub sensitive_components: RuleAction,
@@ -368,7 +369,8 @@ pub fn deny_names(
 /// A `deny` component and a `deny` basename are both exact dentry names.
 /// The hook matches that name anywhere in the walk, so a basename also
 /// denies a directory of that name. `kill` and `log` insert nothing. A name
-/// that is both a component and a basename is stored once.
+/// that is both a component and a basename is stored once. A deny prefix is
+/// not inserted: the probe compares `.env` only when that class is armed.
 pub fn deny_names_for_actions(
     policy: &Policy,
     actions: &DetectionActions,
@@ -391,6 +393,32 @@ pub fn deny_names_for_actions(
         )?;
     }
     Ok(names)
+}
+
+/// Whether the dentry walk should compare the `.env` component prefix.
+///
+/// `None`, a class that is not `deny`, and an empty prefix list arm nothing.
+/// `deny` with any prefix other than `.env` refuses to attach. `.env` is not
+/// inserted into `DENY_COMP`; the probe does the prefix compare itself.
+pub fn env_prefix_deny_enabled(
+    actions: Option<&DetectionActions>,
+    prefixes: &[String],
+) -> Result<bool, String> {
+    let Some(actions) = actions else {
+        return Ok(false);
+    };
+    if actions.sensitive_component_prefixes != RuleAction::Deny {
+        return Ok(false);
+    }
+    if prefixes.is_empty() {
+        return Ok(false);
+    }
+    if let Some(other) = prefixes.iter().find(|prefix| prefix.as_str() != ".env") {
+        return Err(format!(
+            "actions.sensitive_component_prefixes deny supports only \".env\", not \"{other}\""
+        ));
+    }
+    Ok(true)
 }
 
 fn push_deny_names(
@@ -828,5 +856,36 @@ mod tests {
             deny_names(&policy, None, &rules, &files[1..2]).unwrap(),
             vec![".ssh".to_string(), "id_ed25519".to_string()]
         );
+    }
+
+    #[test]
+    fn env_prefix_deny_is_only_the_dot_env_prefix() {
+        let mut actions = class_actions(RuleAction::Deny, RuleAction::Log);
+        actions.sensitive_component_prefixes = RuleAction::Deny;
+        assert_eq!(
+            env_prefix_deny_enabled(None, &[".env".to_string()]).unwrap(),
+            false
+        );
+        assert_eq!(
+            env_prefix_deny_enabled(Some(&actions), &[".env".to_string()]).unwrap(),
+            true
+        );
+        let names = deny_names(&Policy::builtin(), Some(&actions), &[], &[]).unwrap();
+        assert!(
+            !names.iter().any(|name| name == ".env" || name == ".envrc"),
+            "{names:?}"
+        );
+        assert_eq!(env_prefix_deny_enabled(Some(&actions), &[]).unwrap(), false);
+        actions.sensitive_component_prefixes = RuleAction::Log;
+        assert_eq!(
+            env_prefix_deny_enabled(Some(&actions), &[".env".to_string()]).unwrap(),
+            false
+        );
+        actions.sensitive_component_prefixes = RuleAction::Deny;
+        let err =
+            env_prefix_deny_enabled(Some(&actions), &[".env".to_string(), ".secret".to_string()])
+                .unwrap_err();
+        assert!(err.contains("sensitive_component_prefixes"), "{err}");
+        assert!(err.contains(".secret"), "{err}");
     }
 }

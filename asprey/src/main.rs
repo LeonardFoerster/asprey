@@ -26,13 +26,13 @@ use asprey_core::{
     ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusCursor,
     StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
     alerts_include_medium, apply_agent_file, counter_advanced, deny_names, enabled_agent_ids,
-    enforce_gate, enforcement_action, event_from_bytes, format_denied_line, format_detection_line,
-    format_enforced_fallback_line, format_enforced_line, format_identity_line, gnu_build_id,
-    include_known_agents, install_boot_file, installed_agents, interpret, known_agent_ids,
-    list_briefs_for, load_boot_config, merge_installed, open_private_event_log, parse_agents,
-    parse_proc_stat, plan_reconcile, plan_sync_seed, read_cwd, read_info_with,
-    read_install_entries, record_component_match, resolve, resolve_event, seed_agents, select_tree,
-    task_dir, to_json_line, validate_trace_formats,
+    enforce_gate, enforcement_action, env_prefix_deny_enabled, event_from_bytes,
+    format_denied_line, format_detection_line, format_enforced_fallback_line, format_enforced_line,
+    format_identity_line, gnu_build_id, include_known_agents, install_boot_file, installed_agents,
+    interpret, known_agent_ids, list_briefs_for, load_boot_config, merge_installed,
+    open_private_event_log, parse_agents, parse_proc_stat, plan_reconcile, plan_sync_seed,
+    read_cwd, read_info_with, read_install_entries, record_component_match, resolve, resolve_event,
+    seed_agents, select_tree, task_dir, to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -382,7 +382,13 @@ fn main() -> anyhow::Result<()> {
     let mut output = EventOut::open(run.log_file.as_deref())?;
     let deny_names = deny_names(&policy, run.actions.as_ref(), &run.rules, &run.files)
         .map_err(|err| anyhow::anyhow!("{err}. Refusing to attach"))?;
-    let mut probe = load::load(!deny_names.is_empty())?;
+    let env_prefix =
+        env_prefix_deny_enabled(run.actions.as_ref(), &policy.sensitive_component_prefixes)
+            .map_err(|err| anyhow::anyhow!("{err}. Refusing to attach"))?;
+    // The prefix compare lives in the LSM hooks. Arming the map without
+    // those programs would leave a prefix-only deny as a no-op.
+    let mut probe = load::load(!deny_names.is_empty() || env_prefix)?;
+    load::set_env_prefix_deny(&mut probe, env_prefix)?;
     let path_rules = load::fill_deny(&mut probe, &deny_names)?;
     let home_dir = std::env::var_os("HOME").map(std::path::PathBuf::from);
     let inode_paths = load::collect_deny_inode_paths(&deny_names, home_dir.as_deref());
@@ -415,7 +421,7 @@ fn main() -> anyhow::Result<()> {
     });
     let mut ui_status_cursor = StatusCursor::default();
     let mut stealth_tui_pid: Option<u32> = None;
-    let mode = dashboard_mode(&run, !deny_names.is_empty());
+    let mode = dashboard_mode(&run, !deny_names.is_empty() || env_prefix);
     let mut board = AgentBoard::with_mode(Duration::from_millis(status_hold_ms), mode);
     let mut status_refresh = status
         .as_ref()

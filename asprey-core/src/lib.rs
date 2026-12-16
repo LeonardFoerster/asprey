@@ -61,8 +61,8 @@ pub use report::{
 };
 pub use rules::{
     ComponentRule, DetectionActions, FileRule, MAX_FILE_RULES, RuleAction, RuleDecision,
-    component_path, deny_names, deny_names_for_actions, resolve_action, resolve_decision,
-    resolve_event,
+    component_path, deny_names, deny_names_for_actions, env_prefix_deny_enabled, resolve_action,
+    resolve_decision, resolve_event,
 };
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,

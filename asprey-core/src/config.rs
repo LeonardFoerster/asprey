@@ -117,7 +117,7 @@ where
 fn finish_actions(draft: ActionsDraft) -> Result<DetectionActions, String> {
     Ok(DetectionActions {
         sensitive_components: required_action("sensitive_components", draft.sensitive_components)?,
-        sensitive_component_prefixes: action_not_deny(
+        sensitive_component_prefixes: required_action(
             "sensitive_component_prefixes",
             draft.sensitive_component_prefixes,
         )?,
@@ -141,7 +141,7 @@ fn action_not_deny(name: &str, value: Option<RuleAction>) -> Result<RuleAction, 
     let action = required_action(name, value)?;
     if action == RuleAction::Deny {
         return Err(format!(
-            "actions.{name} cannot be deny; deny applies to sensitive_components and sensitive_basenames only"
+            "actions.{name} cannot be deny; deny applies to sensitive_components, sensitive_basenames, and sensitive_component_prefixes only"
         ));
     }
     Ok(action)
@@ -1150,7 +1150,7 @@ files:
             "{err}"
         );
 
-        let err = parse_config(
+        parse_config(
             "\
 auto: true
 actions:
@@ -1164,8 +1164,24 @@ actions:
   unusual_connect: log
 ",
         )
+        .expect("sensitive_component_prefixes deny parses");
+
+        let err = parse_config(
+            "\
+auto: true
+actions:
+  sensitive_components: deny
+  sensitive_component_prefixes: log
+  sensitive_basenames: deny
+  sensitive_suffixes: deny
+  sensitive_component_paths: log
+  unexpected_exec: log
+  metadata_endpoint: log
+  unusual_connect: log
+",
+        )
         .unwrap_err();
-        assert!(err.contains("sensitive_component_prefixes"), "{err}");
+        assert!(err.contains("sensitive_suffixes"), "{err}");
         assert!(err.contains("cannot be deny"), "{err}");
 
         let err = parse_config(&format!(

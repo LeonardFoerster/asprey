@@ -1,9 +1,10 @@
 //! Load the embedded eBPF object and attach the tracepoints.
 //!
-//! The three LSM programs are loaded only when a deny name will be inserted.
-//! A flag-only run, and a run whose actions are only `kill` or `log`, does not
-//! need BPF LSM. The programs stay in the object either way; `Ebpf::load`
-//! does not verify a program until that program's `load` is called.
+//! The LSM programs are loaded when a deny name will be inserted, or when the
+//! `.env` prefix compare is armed. A flag-only run, and a run whose actions
+//! are only `kill` or `log`, does not need BPF LSM. The programs stay in the
+//! object either way; `Ebpf::load` does not verify a program until that
+//! program's `load` is called.
 
 use asprey_common::{Counters, DENY_KEY_LEN, InodeKey, StealthConfig, TrackedProc};
 use asprey_core::{validate_deny_layout, validate_extended_layout};
@@ -17,6 +18,7 @@ pub struct Probe {
     _lsm: Vec<aya::programs::lsm::LsmLinkId>,
     pub tracked: HashMap<MapData, u32, TrackedProc>,
     pub deny: HashMap<MapData, [u8; DENY_KEY_LEN], u8>,
+    pub prefix_on: Array<MapData, u8>,
     pub inodes: HashMap<MapData, InodeKey, u8>,
     pub stealth: Array<MapData, StealthConfig>,
     pub stats: PerCpuArray<MapData, Counters>,
@@ -156,6 +158,10 @@ pub fn load(attach_lsm: bool) -> anyhow::Result<Probe> {
         ebpf.take_map("PATH_RULES")
             .ok_or_else(|| anyhow::anyhow!("PATH_RULES map missing"))?,
     )?;
+    let prefix_on = Array::try_from(
+        ebpf.take_map("PREFIX_ON")
+            .ok_or_else(|| anyhow::anyhow!("PREFIX_ON map missing"))?,
+    )?;
     let inodes = HashMap::try_from(
         ebpf.take_map("INODE_RULES")
             .ok_or_else(|| anyhow::anyhow!("INODE_RULES map missing"))?,
@@ -179,6 +185,7 @@ pub fn load(attach_lsm: bool) -> anyhow::Result<Probe> {
         _lsm: lsm_links,
         tracked,
         deny,
+        prefix_on,
         inodes,
         stealth,
         stats,
@@ -226,6 +233,16 @@ fn bpf_lsm_ready() -> bool {
         return false;
     };
     validate_deny_layout(&btf).is_ok()
+}
+
+/// Arm the `.env` prefix compare. Value `1` enables it. `0` does not.
+/// A failed update refuses to attach.
+pub fn set_env_prefix_deny(probe: &mut Probe, enabled: bool) -> anyhow::Result<()> {
+    let value = u8::from(enabled);
+    probe
+        .prefix_on
+        .set(0, value, 0)
+        .map_err(|err| anyhow::anyhow!("set PREFIX_ON: {err}. Refusing to attach"))
 }
 
 /// Insert deny names. A failed insert refuses to attach; the caller drops
