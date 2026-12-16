@@ -30,6 +30,12 @@ Passing none of `--pid`, `--name`, `--cgroup`, and `--auto` reads `/etc/asprey/c
 
 A match pulls in tasks whose parent walk, up to 32 steps, already reaches that match. Children that existed before attach are included. The daemon’s own pid is never a root and is never itself inserted. If the first scan finds nothing, the daemon still attaches and warns `no process matched the selector yet; rescanning`.
 
+That line is the window before the first seed. An agent that starts in that window is untracked until a later scan sees a matching comm or an ancestor. Forks of an untracked process are not repaired by the fork probe. The rescan can repair a process whose comm matches later.
+
+`node`, `python`, and `agent` comms do not match. That is the catalog boundary. A Node or Python agent is out of scope until a card names it. Coverage is the executable basename list in the README, not every child of a shell.
+
+A non-zero `map_full` exits the process. `Restart=on-failure` in `packaging/asprey.service` starts a new process with an empty map. The degraded bit denies the already-tracked root until that exit. The child that failed to insert is untracked during that window.
+
 ## Boot
 
 `asprey` with no arguments is the boot command. It follows [`configs/example.yml`](../configs/example.yml), which is compiled into the binary. `/etc/asprey/config.yml` replaces that example when the file is present. [`configs/config.yml`](../configs/config.yml) parses to the same run and is the file the install commands copy. The settings are:
@@ -630,10 +636,10 @@ events_received=… events_logged=… events_suppressed=… events_malformed=…
 | `tree_alive` | Userspace nodes still marked alive. Not a count of map keys |
 | `emitted` | Successful ring writes, summed across CPUs |
 | `dropped` | Failed ring writes, summed across CPUs |
-| `map_full` | Failed `TRACKED` inserts on fork, summed across CPUs |
-| `walk_cap` | Tracked opens denied because the dentry walk reached 40 steps, summed across CPUs. The line has no path |
+| `map_full` | Failed `TRACKED` inserts on fork, summed across CPUs. An increase logs `map_full count=N` at error and the process exits non-zero. That line has no path, comm, or pid |
+| `walk_cap` | Tracked opens denied because the dentry walk reached 40 steps, summed across CPUs. An increase logs `walk_cap count=N` at error and the process stays up. That line has no path, comm, or pid |
 
-A failed stats read is `stats read failed: …` at warn, and the loop continues. `--stats-ms 0` skips the periodic line only.
+A failed stats read is `stats read failed: …` at warn, and the loop continues. `--stats-ms 0` skips the periodic line only. After each ring drain, and before the next `/proc` scan, the daemon reads the summed counters again. That read is not the periodic line. An increase in `map_full` logs `map_full count=N` at error and the process exits non-zero. An increase in `walk_cap` logs `walk_cap count=N` at error and the process stays up. Neither of those lines has a path, a comm, or a pid. A failed read on that check logs `stats read failed: …` at warn, keeps the previous counts, and does not exit.
 
 ## Status line
 
@@ -724,6 +730,6 @@ Stop with SIGINT (Ctrl-C). The handler only sets a flag. `ctrlc` installs it wit
 
 SIGTERM and SIGHUP are not caught. Their default action kills the process without the counter line, without `detaching`, and without a newline after the status row. `SIGKILL` does the same. The kernel still closes the file descriptors, which drops the probes.
 
-A closed stdout, or a pipe reader that exited, logs `event log closed; stopping`, ends the status row with a newline when it is showing, prints the counters, logs `detaching`, and exits 0. Rust ignores `SIGPIPE`. Any other write error ends the status row the same way, returns that error, and skips the summary.
+A closed stdout, or a pipe reader that exited, logs `event log closed; stopping`, ends the status row with a newline when it is showing, prints the counters, logs `detaching`, and exits 0. Rust ignores `SIGPIPE`. Any other write error ends the status row the same way, returns that error, and skips the summary. A higher summed `map_full` logs `map_full count=…` at error and returns `map_full`. That return skips the summary and `detaching`, and the links drop when the process returns. The unit's `Restart=on-failure` starts a new process with an empty map. An increase in `walk_cap` logs `walk_cap count=…` at error and does not return.
 
 CLI, policy, and tracefs failures happen before load. An object-load failure names `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN`, and `/sys/kernel/btf/vmlinux`, and says nothing was attached. A probe load or attach failure names the probe. A tracefs mismatch says `Refusing to attach` and includes the offset the probe expected. When the ring fd is invalid, `poll` returns immediately and the loop spins until the stop flag is set.

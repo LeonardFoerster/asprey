@@ -68,7 +68,8 @@ pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
 };
 pub use track::{
-    ProcSnapshot, ReconcilePlan, SeedEdit, SeedPlan, TrackEdit, plan_reconcile, plan_sync_seed,
+    ProcSnapshot, ReconcilePlan, SeedEdit, SeedPlan, TrackEdit, counter_advanced, plan_reconcile,
+    plan_sync_seed,
 };
 
 #[cfg(test)]

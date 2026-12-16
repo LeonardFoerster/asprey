@@ -141,6 +141,6 @@ These are properties of the current matchers, not a backlog of features that alr
 
 **Attribution gaps.** Pids are the daemon's namespace. A child whose ancestor chain was already re-parented to init before attach is included only if some living ancestor still matches the selector. The original parent cannot be recovered. Parent walks stop at 32 steps.
 
-**The map and the ring lose events quietly.** More than 16,384 tracked thread ids increments `map_full`. The fork line is still emitted, and later syscalls from that child miss unless another key (its leader) hits. A full ring increments `dropped` and the event is gone. A failed path read produces neither an event nor a `dropped` count.
+**The map and the ring lose events.** More than 16,384 tracked thread ids increments `map_full`. The fork line is still emitted, and later syscalls from that child miss unless another key (its leader) hits. A summed `map_full` that increased exits the process instead of leaving that child allowed. A full ring increments `dropped` and the event is gone. A failed path read produces neither an event nor a `dropped` count.
 
 **No content, no DNS, no other syscalls.** Reads and writes of an already-open fd are invisible. Unlink, bind, and accept are invisible. A connect to a metadata hostname is invisible unless the address is one of the three configured literals.

@@ -137,6 +137,11 @@ pub fn plan_sync_seed(existing: Option<TrackedProc>, seed: &TrackedSeed) -> Seed
     }
 }
 
+/// A summed counter advanced. A decrease, including a wrap, is not an advance.
+pub fn counter_advanced(previous: u64, current: u64) -> bool {
+    current > previous
+}
+
 fn seed_to_edit(seed: &TrackedSeed) -> TrackEdit {
     TrackEdit {
         root_tgid: seed.root_pid,
@@ -306,6 +311,14 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn counter_advances_only_upward() {
+        assert!(!counter_advanced(0, 0));
+        assert!(counter_advanced(0, 1));
+        assert!(!counter_advanced(4, 4));
+        assert!(counter_advanced(4, 5));
     }
 
     #[test]

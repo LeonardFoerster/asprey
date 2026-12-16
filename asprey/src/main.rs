@@ -25,8 +25,8 @@ use asprey_core::{
     EnforceAction, EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource,
     ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusCursor,
     StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
-    alerts_include_medium, apply_agent_file, deny_names, enabled_agent_ids, enforce_gate,
-    enforcement_action, event_from_bytes, format_denied_line, format_detection_line,
+    alerts_include_medium, apply_agent_file, counter_advanced, deny_names, enabled_agent_ids,
+    enforce_gate, enforcement_action, event_from_bytes, format_denied_line, format_detection_line,
     format_enforced_fallback_line, format_enforced_line, format_identity_line, gnu_build_id,
     include_known_agents, install_boot_file, installed_agents, interpret, known_agent_ids,
     list_briefs_for, load_boot_config, merge_installed, open_private_event_log, parse_agents,
@@ -405,6 +405,8 @@ fn main() -> anyhow::Result<()> {
     let mut next_board_publish = Instant::now();
     let mut next_board_age = Instant::now() + Duration::from_secs(1);
     let mut metrics = Metrics::default();
+    let mut last_map_full = 0u64;
+    let mut last_walk_cap = 0u64;
     let mut tracker = (status.is_some() || !session.is_frame()).then(|| {
         StatusTracker::new(
             Duration::from_millis(status_idle_ms),
@@ -632,6 +634,24 @@ fn main() -> anyhow::Result<()> {
                     metrics.suppressed = metrics.suppressed.wrapping_add(1);
                 }
             }
+        }
+
+        // Before the discover scan. A stats miss keeps the last counts.
+        // `map_full` returns without `detaching`, matching a JSON write error.
+        // The links drop when this process returns.
+        match sum_counters(&probe.stats) {
+            Ok(counters) => {
+                if counter_advanced(last_map_full, counters.map_full) {
+                    log::error!("map_full count={}", counters.map_full);
+                    anyhow::bail!("map_full");
+                }
+                if counter_advanced(last_walk_cap, counters.walk_cap) {
+                    log::error!("walk_cap count={}", counters.walk_cap);
+                    last_walk_cap = counters.walk_cap;
+                }
+                last_map_full = counters.map_full;
+            }
+            Err(err) => log::warn!("stats read failed: {err}"),
         }
 
         if Instant::now() >= next_discover {
