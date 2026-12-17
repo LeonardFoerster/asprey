@@ -389,7 +389,13 @@ pub struct InodeFill {
 fn read_btrfs_offsets() -> Option<BtrfsOffsets> {
     let found = std::fs::read("/sys/kernel/btf/vmlinux")
         .map_err(|err| format!("read vmlinux BTF: {err}"))
-        .and_then(|btf| btrfs_offsets(&btf));
+        .and_then(|btf| {
+            // The second file exists only when btrfs is a loaded module.
+            btrfs_offsets(&btf, None).or_else(|err| {
+                let module = std::fs::read("/sys/kernel/btf/btrfs").map_err(|_| err)?;
+                btrfs_offsets(&btf, Some(&module))
+            })
+        });
     match found {
         Ok(offsets) => Some(offsets),
         Err(err) => {

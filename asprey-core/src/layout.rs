@@ -144,8 +144,8 @@ struct FieldHit {
     type_id: u32,
 }
 
-struct ParsedBtf<'a> {
-    strings: &'a [u8],
+struct ParsedBtf {
+    strings: Vec<u8>,
     types: Vec<TypeRec>,
 }
 
@@ -217,9 +217,13 @@ pub struct BtrfsOffsets {
     pub root_id: u64,
 }
 
-/// `Err` when vmlinux BTF does not describe btrfs, as when it is a module.
-pub fn btrfs_offsets(btf: &[u8]) -> Result<BtrfsOffsets, String> {
-    let parsed = parse_btf(btf)?;
+/// `module` is `/sys/kernel/btf/btrfs`, for a kernel where btrfs is a module
+/// and vmlinux BTF does not describe it. `Err` when neither blob does.
+pub fn btrfs_offsets(btf: &[u8], module: Option<&[u8]>) -> Result<BtrfsOffsets, String> {
+    let mut parsed = parse_btf(btf)?;
+    if let Some(module) = module {
+        parsed.append_split(module)?;
+    }
     let field = |type_id: u32, owner: &str, name: &str| {
         parsed
             .find_field(type_id, &[name], 0, 0)?
@@ -242,7 +246,21 @@ pub fn btrfs_offsets(btf: &[u8]) -> Result<BtrfsOffsets, String> {
     })
 }
 
-fn parse_btf(data: &[u8]) -> Result<ParsedBtf<'_>, String> {
+fn parse_btf(data: &[u8]) -> Result<ParsedBtf, String> {
+    let (types, strings) = btf_sections(data)?;
+    if strings.first() != Some(&0) {
+        return Err(
+            "vmlinux BTF string section is missing its leading NUL. Refusing to attach".to_string(),
+        );
+    }
+    Ok(ParsedBtf {
+        strings: strings.to_vec(),
+        types: parse_types(types)?,
+    })
+}
+
+/// The type and string sections of one BTF blob.
+fn btf_sections(data: &[u8]) -> Result<(&[u8], &[u8]), String> {
     if data.len() < 24 {
         return Err("vmlinux BTF is truncated. Refusing to attach".to_string());
     }
@@ -286,16 +304,7 @@ fn parse_btf(data: &[u8]) -> Result<ParsedBtf<'_>, String> {
     if type_end > data.len() || str_end > data.len() {
         return Err("vmlinux BTF is truncated. Refusing to attach".to_string());
     }
-    let strings = &data[str_start..str_end];
-    if strings.first() != Some(&0) {
-        return Err(
-            "vmlinux BTF string section is missing its leading NUL. Refusing to attach".to_string(),
-        );
-    }
-    Ok(ParsedBtf {
-        strings,
-        types: parse_types(&data[type_start..type_end])?,
-    })
+    Ok((&data[type_start..type_end], &data[str_start..str_end]))
 }
 
 fn parse_types(raw: &[u8]) -> Result<Vec<TypeRec>, String> {
@@ -370,7 +379,16 @@ fn parse_members(raw: &[u8], kflag: bool) -> Result<Vec<Member>, String> {
     Ok(members)
 }
 
-impl ParsedBtf<'_> {
+impl ParsedBtf {
+    /// Add a module's split BTF. Its type ids and string offsets continue
+    /// after the base ones, so appending both sections resolves them.
+    fn append_split(&mut self, data: &[u8]) -> Result<(), String> {
+        let (types, strings) = btf_sections(data)?;
+        self.types.extend(parse_types(types)?);
+        self.strings.extend_from_slice(strings);
+        Ok(())
+    }
+
     fn string(&self, off: u32) -> Result<&str, String> {
         let off = u32_as_usize(off)?;
         let rest = self
@@ -583,6 +601,8 @@ format:
     struct BtfBuilder {
         strings: Vec<u8>,
         types: Vec<u8>,
+        /// Length of the base strings, for a module's split BTF.
+        str_base: u32,
     }
 
     impl BtfBuilder {
@@ -590,6 +610,15 @@ format:
             Self {
                 strings: vec![0],
                 types: Vec::new(),
+                str_base: 0,
+            }
+        }
+
+        fn split(base: &BtfBuilder) -> Self {
+            Self {
+                strings: Vec::new(),
+                types: Vec::new(),
+                str_base: u32::try_from(base.strings.len()).unwrap(),
             }
         }
 
@@ -597,7 +626,7 @@ format:
             if text.is_empty() {
                 return 0;
             }
-            let off = u32::try_from(self.strings.len()).unwrap();
+            let off = self.str_base + u32::try_from(self.strings.len()).unwrap();
             self.strings.extend(text.as_bytes());
             self.strings.push(0);
             off
@@ -701,6 +730,43 @@ format:
         binprm.extend(member(file_name, 12, 88, 0, true));
         btf.add("linux_binprm", super::KIND_STRUCT, 2, true, 256, &binprm);
         btf.finish()
+    }
+
+    #[test]
+    fn btrfs_offsets_come_from_the_module_when_vmlinux_has_none() {
+        // Base: 1 int, 2 super_block.
+        let mut base = BtfBuilder::new();
+        let s_magic = base.intern("s_magic");
+        base.add("u64", super::KIND_INT, 0, false, 8, &[0, 0, 0, 0]);
+        let sb = member(s_magic, 1, 96, 0, false);
+        base.add("super_block", super::KIND_STRUCT, 1, false, 128, &sb);
+
+        // Module: 3 btrfs_key, 4 btrfs_root, 5 btrfs_inode.
+        let mut module = BtfBuilder::split(&base);
+        let objectid = module.intern("objectid");
+        let root_key = module.intern("root_key");
+        let root = module.intern("root");
+        let vfs_inode = module.intern("vfs_inode");
+        let key = member(objectid, 1, 0, 0, false);
+        module.add("btrfs_key", super::KIND_STRUCT, 1, false, 17, &key);
+        let fields = member(root_key, 3, 40, 0, false);
+        module.add("btrfs_root", super::KIND_STRUCT, 1, false, 64, &fields);
+        let mut inode = Vec::new();
+        inode.extend(member(root, 1, 0, 0, false));
+        inode.extend(member(vfs_inode, 1, 320, 0, false));
+        module.add("btrfs_inode", super::KIND_STRUCT, 2, false, 512, &inode);
+
+        let (base, module) = (base.finish(), module.finish());
+        assert!(super::btrfs_offsets(&base, None).is_err());
+        assert_eq!(
+            super::btrfs_offsets(&base, Some(&module)),
+            Ok(super::BtrfsOffsets {
+                s_magic: 96,
+                vfs_inode: 320,
+                root: 0,
+                root_id: 40,
+            })
+        );
     }
 
     #[test]
