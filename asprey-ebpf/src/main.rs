@@ -811,8 +811,13 @@ fn name_denied(dentry: *const u8, env_prefix: bool) -> bool {
         Ok(bytes) => bytes.len(),
         Err(_) => return false,
     };
-    if len == 0 || len > DENY_KEY_LEN - 1 {
+    if len == 0 {
         return false;
+    }
+    // Too long to be a key. The prefix needs only the first five bytes, which
+    // a truncated read still has.
+    if len > DENY_KEY_LEN - 1 {
+        return env_prefix && env_component_denied(&buf, len);
     }
     let mut key = [0u8; DENY_KEY_LEN];
     clear_key(&mut key);
@@ -830,9 +835,9 @@ fn name_denied(dentry: *const u8, env_prefix: bool) -> bool {
 }
 
 /// `.env`, or `.env.` plus a suffix. `.envrc` has `buf[4] == b'r'`.
-/// `environment` does not start with `.env`. Longer than 31 bytes cannot match.
+/// `environment` does not start with `.env`. `len` may be a truncated length.
 fn env_component_denied(buf: &[u8], len: usize) -> bool {
-    if len < 4 || len > DENY_KEY_LEN - 1 {
+    if len < 4 {
         return false;
     }
     if buf[0] != b'.' || buf[1] != b'e' || buf[2] != b'n' || buf[3] != b'v' {
@@ -1075,7 +1080,8 @@ fn unix_env_prefix_denied(scan: &UnixScan) -> bool {
         return false;
     }
     let len = scan.len;
-    if !(4..=31).contains(&len) {
+    // 32 marks a longer component. `name` still holds its first 31 bytes.
+    if !(4..=32).contains(&len) {
         return false;
     }
     let name = &scan.name;

@@ -816,6 +816,27 @@ mod rename_tests {
         })
     }
 
+    /// Needs root and BPF LSM. A name too long for a rule key still has the
+    /// prefix.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn a_long_env_name_is_refused() {
+        let dir = std::env::temp_dir().join(format!("asprey-env-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let long = dir.join(".env.production.local.backup-2026-12-17");
+        let other = dir.join(".environment.production.local.backup-2026");
+        std::fs::write(&long, b"x").unwrap();
+        std::fs::write(&other, b"x").unwrap();
+
+        let mut probe = load(true).unwrap();
+        set_env_prefix_deny(&mut probe, true).unwrap();
+        let refused = as_tracked(&mut probe, || {
+            [&long, &other].map(|path| std::fs::File::open(path).is_err())
+        });
+        assert_eq!(refused, [true, false]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Needs root and BPF LSM. A map of two: the agent and one child.
     #[test]
     #[ignore = "needs root and BPF LSM"]
