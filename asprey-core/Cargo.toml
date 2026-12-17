@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 asprey-common = { path = "../asprey-common" }
+libc = { workspace = true }
 serde = { workspace = true }
 serde-saphyr = "3.0.0"
 serde_json = { workspace = true }

@@ -114,6 +114,7 @@ name = "asprey-core"
 version = "0.2.0"
 dependencies = [
  "asprey-common",
+ "libc",
  "serde",
  "serde-saphyr",
  "serde_json",
