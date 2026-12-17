@@ -32,8 +32,8 @@ use asprey_core::{
     install_boot_file, installed_agents, interpret, known_agent_ids, list_briefs_for,
     load_boot_config, merge_installed, open_private_event_log, parse_agents, parse_proc_stat,
     plan_pin_candidates, plan_reconcile, plan_sync_seed, read_cwd, read_info_with,
-    read_install_entries, record_component_match, resolve, resolve_event, seed_agents, select_pins,
-    select_tree, task_dir, to_json_line, validate_trace_formats,
+    read_install_entries, read_lossy, record_component_match, resolve, resolve_event, seed_agents,
+    select_pins, select_tree, task_dir, to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -1235,7 +1235,7 @@ fn terminate_group(
 }
 
 fn live_starttime(proc_root: &Path, pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
+    let stat = read_lossy(&proc_root.join(pid.to_string()).join("stat"))?;
     parse_proc_stat(&stat).map(|(_, starttime)| starttime)
 }
 
@@ -1494,4 +1494,23 @@ fn write_record(out: &mut BufWriter<Box<dyn Write>>, line: &str) -> io::Result<(
     out.write_all(line.as_bytes())?;
     out.write_all(b"\n")?;
     out.flush()
+}
+
+#[cfg(test)]
+mod starttime_tests {
+    use super::*;
+
+    #[test]
+    fn a_comm_that_is_not_utf8_still_has_a_starttime() {
+        let root = std::env::temp_dir().join(format!("asprey-start-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("7")).unwrap();
+        std::fs::write(
+            root.join("7/stat"),
+            b"7 (a\xff) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4242 0 0\n",
+        )
+        .unwrap();
+        let live = live_starttime(&root, 7);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(live, Some(4242));
+    }
 }

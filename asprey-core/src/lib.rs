@@ -41,7 +41,7 @@ pub use config::{
 pub use decode::{bytes_to_string, event_from_bytes, format_sockaddr};
 pub use discover::{
     ProcInfo, Selector, TrackedSeed, list_briefs, list_briefs_for, parse_proc_stat, read_cwd,
-    read_info, read_info_with, select_tree, task_dir,
+    read_info, read_info_with, read_lossy, select_tree, task_dir,
 };
 pub use enforce::{
     EnforceAction, EnforceGate, enforce_gate, enforcement_action, event_start_ticks,
@@ -55,8 +55,8 @@ pub use observe::{
     EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
 };
 pub use pins::{
-    PinCandidate, PinReport, new_hits, pin_list_sha256, plan_pin_candidates, retained_keys,
-    select_pins, stale_keys, superblock_dev,
+    PinCandidate, PinReport, insert_order, new_hits, pin_list_sha256, plan_pin_candidates,
+    retained_keys, select_pins, stale_keys, superblock_dev,
 };
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,

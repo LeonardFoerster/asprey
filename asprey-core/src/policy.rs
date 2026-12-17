@@ -9,6 +9,7 @@
 
 use serde::Deserialize;
 use std::fs;
+use std::net::IpAddr;
 use std::path::Path;
 
 use asprey_common::{KIND_CONNECT, KIND_EXEC, KIND_OPEN};
@@ -315,7 +316,15 @@ impl Policy {
         let Some((host, _)) = split_host_port(target) else {
             return false;
         };
-        self.metadata_addrs.iter().any(|addr| addr == host)
+        // By value: an IPv6 socket reaches an IPv4 address in its mapped
+        // form, and one IPv6 address has many spellings.
+        let parse = |text: &str| text.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+        let Some(host) = parse(host) else {
+            return false;
+        };
+        self.metadata_addrs
+            .iter()
+            .any(|addr| parse(addr) == Some(host))
     }
 
     fn connect_is_unusual(&self, target: &str) -> bool {
@@ -458,6 +467,28 @@ mod tests {
             policy.detection_hit(KIND_OPEN, "/etc/hostname"),
             DetectionHit::default()
         );
+    }
+
+    #[test]
+    fn metadata_addresses_match_by_value() {
+        let policy = Policy::builtin();
+        for target in [
+            "[::ffff:169.254.169.254]:80",
+            "[::ffff:169.254.170.2]:80",
+            "[fd00:ec2::254]:80",
+        ] {
+            let hit = policy.detection_hit(KIND_CONNECT, target);
+            assert!(hit.metadata_endpoint, "{target}");
+        }
+        let spelled =
+            Policy::from_json(r#"{"metadata_addrs":["FD00:EC2:0:0:0:0:0:254"]}"#).unwrap();
+        assert!(
+            spelled
+                .detection_hit(KIND_CONNECT, "[fd00:ec2::254]:80")
+                .metadata_endpoint
+        );
+        let other = policy.detection_hit(KIND_CONNECT, "[::ffff:10.0.0.1]:80");
+        assert!(!other.metadata_endpoint);
     }
 
     #[test]

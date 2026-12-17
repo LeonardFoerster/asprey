@@ -192,6 +192,35 @@ pub fn retained_keys(links: &[(InodeKey, u64)], planned: &HashSet<InodeKey>) -> 
         .collect()
 }
 
+/// The keys to put in the map, at most `cap`, and how many did not fit.
+///
+/// `firm` are the current pins of explicit paths and real directory children,
+/// `linked` the current pins reached through a symlinked child. A retained key
+/// only takes room that `firm` leaves: anyone can make a key stay retained by
+/// pointing a link at their own file and removing it again.
+pub fn insert_order(
+    firm: &[InodeKey],
+    retained: &[InodeKey],
+    linked: &[InodeKey],
+    cap: usize,
+) -> (Vec<InodeKey>, usize) {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut dropped = 0usize;
+    for key in firm.iter().chain(retained).chain(linked) {
+        if seen.contains(key) {
+            continue;
+        }
+        if out.len() >= cap {
+            dropped += 1;
+            continue;
+        }
+        seen.insert(*key);
+        out.push(*key);
+    }
+    (out, dropped)
+}
+
 /// Keys in the map that no current pin produces.
 pub fn stale_keys(in_map: &[InodeKey], wanted: &HashSet<InodeKey>) -> Vec<InodeKey> {
     in_map
@@ -369,6 +398,25 @@ mod tests {
         let planned = HashSet::from([key(1, 1)]);
         let links = [(key(1, 1), 1), (key(1, 2), 1), (key(1, 3), 0)];
         assert_eq!(super::retained_keys(&links, &planned), vec![key(1, 2)]);
+    }
+
+    #[test]
+    fn a_retained_key_never_displaces_a_current_pin() {
+        let firm = [key(1, 1), key(1, 2)];
+        let junk = [key(1, 8), key(1, 9)];
+        assert_eq!(
+            super::insert_order(&firm, &junk, &[], 2),
+            (firm.to_vec(), 2)
+        );
+    }
+
+    #[test]
+    fn a_symlinked_child_yields_to_a_renamed_file() {
+        let (firm, renamed, linked) = (key(1, 1), key(1, 2), key(1, 3));
+        assert_eq!(
+            super::insert_order(&[firm], &[renamed], &[linked], 2),
+            (vec![firm, renamed], 1)
+        );
     }
 
     #[test]

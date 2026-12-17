@@ -19,8 +19,8 @@ use asprey_common::{
     StealthConfig, TrackedProc,
 };
 use asprey_core::{
-    BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, new_hits, pin_list_sha256, retained_keys,
-    stale_keys, superblock_dev, validate_deny_layout, validate_extended_layout,
+    BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, insert_order, new_hits, pin_list_sha256,
+    retained_keys, stale_keys, superblock_dev, validate_deny_layout, validate_extended_layout,
 };
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya::programs::{Lsm, TracePoint};
@@ -462,17 +462,19 @@ fn inode_key(mountinfo: &str, path: &str, subvol_keys: bool) -> Option<(InodeKey
     Some((key, found.btrfs && subvol == 0, file))
 }
 
-/// Make `INODE_RULES` match `report.insert`, plus the files that were pinned
-/// before and have since been renamed: remove keys that are neither, then
-/// insert. A metadata miss is a race after `present_pins` and counts as a
-/// skip. An error returns here and does not name the path. The caller refuses
-/// to attach on startup. A refresh logs and keeps running.
+/// Make `INODE_RULES` match `report.insert`, plus as many of the files that
+/// were pinned before and have since been renamed as still fit: remove the
+/// other keys, then insert. A metadata miss is a race after `present_pins` and
+/// counts as a skip. An error returns here and does not name the path. The
+/// caller refuses to attach on startup. A refresh logs and keeps running.
 pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<InodeFill> {
     let mut skipped = report.skipped;
     let mut ambiguous = 0usize;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|err| anyhow::anyhow!("read /proc/self/mountinfo: {err}. Refusing to attach"))?;
-    let mut wanted = Vec::with_capacity(report.insert.len());
+    let listed: HashSet<&Path> = report.insert.iter().map(Path::new).collect();
+    let mut firm = Vec::with_capacity(report.insert.len());
+    let mut linked = Vec::new();
     let mut pinned = StdHashMap::new();
     let mut opened = StdHashMap::new();
     for path in &report.insert {
@@ -481,18 +483,26 @@ pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<Inod
             continue;
         };
         ambiguous += usize::from(unsure);
-        wanted.push(key);
+        let path_ref = Path::new(path);
+        let child = path_ref.parent().is_some_and(|dir| listed.contains(dir));
+        if child && path_ref.is_symlink() {
+            linked.push(key);
+        } else {
+            firm.push(key);
+        }
         pinned.entry(key).or_insert_with(|| path.clone());
         opened.insert(key, file);
     }
-    let planned: HashSet<InodeKey> = wanted.iter().copied().collect();
+    let planned: HashSet<InodeKey> = firm.iter().chain(&linked).copied().collect();
     let links: Vec<(InodeKey, u64)> = probe
         .held
         .iter()
         .map(|(key, file)| (*key, file.metadata().map_or(0, |meta| meta.nlink())))
         .collect();
-    let retained = retained_keys(&links, &planned);
-    let keep: HashSet<InodeKey> = planned.iter().chain(&retained).copied().collect();
+    let mut retained = retained_keys(&links, &planned);
+    let (order, over) = insert_order(&firm, &retained, &linked, MAX_DENY_INODES as usize);
+    let keep: HashSet<InodeKey> = order.iter().copied().collect();
+    retained.retain(|key| keep.contains(key));
     let in_map = probe
         .inodes
         .keys()
@@ -509,21 +519,15 @@ pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<Inod
         let _ = probe.inode_hits.remove(key);
         probe.hits_seen.remove(key);
     }
-    // Retained keys go first. A planned one that no longer fits beside them
-    // is dropped, from the tail.
-    let mut inserted = HashSet::new();
-    let mut dropped = report.dropped;
-    for key in retained.iter().chain(&wanted) {
-        if inserted.len() >= MAX_DENY_INODES as usize && !inserted.contains(key) {
-            dropped += 1;
-            continue;
-        }
+    for key in &order {
         probe
             .inodes
             .insert(key, 1u8, 0)
             .map_err(|err| anyhow::anyhow!("insert deny inode: {err}. Refusing to attach"))?;
-        inserted.insert(*key);
     }
+    // A key that did not fit is not held, so it cannot come back as renamed.
+    opened.retain(|key, _| keep.contains(key));
+    pinned.retain(|key, _| keep.contains(key));
     for key in &retained {
         if let Some(file) = probe.held.remove(key) {
             opened.insert(*key, file);
@@ -536,9 +540,9 @@ pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<Inod
     probe.pinned = pinned;
     probe.moved = retained.iter().copied().collect();
     Ok(InodeFill {
-        inserted: inserted.len(),
+        inserted: order.len(),
         skipped,
-        dropped,
+        dropped: report.dropped + over,
         removed: stale.len(),
         retained: retained.len(),
         ambiguous,
@@ -611,6 +615,8 @@ pub fn expand_pin_dirs(candidates: &[PinCandidate]) -> Vec<PinCandidate> {
         .iter()
         .map(|candidate| candidate.path.clone())
         .collect();
+    // Appended last, so the cap drops these before any real child.
+    let mut links = Vec::new();
     for candidate in candidates {
         let path = std::path::Path::new(&candidate.path);
         let Ok(meta) = std::fs::metadata(path) else {
@@ -631,12 +637,18 @@ pub fn expand_pin_dirs(candidates: &[PinCandidate]) -> Vec<PinCandidate> {
             if !seen.insert(owned.clone()) {
                 continue;
             }
-            expanded.push(PinCandidate {
+            let into = if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+                &mut links
+            } else {
+                &mut expanded
+            };
+            into.push(PinCandidate {
                 path: owned,
                 required: false,
             });
         }
     }
+    expanded.append(&mut links);
     expanded
 }
 
@@ -777,6 +789,38 @@ mod btrfs_tests {
             pin(&mut probe, other);
             assert_eq!(refused(&mut probe, &[pinned, other]), [true, true]);
         }
+    }
+}
+
+#[cfg(test)]
+mod expand_tests {
+    use super::*;
+
+    /// Anyone who can write a pinned directory chooses where its links point,
+    /// so they must not push real files past the cap.
+    #[test]
+    fn symlinked_children_come_after_every_real_child() {
+        let root = std::env::temp_dir().join(format!("asprey-expand-{}", std::process::id()));
+        let (first, second) = (root.join("first"), root.join("second"));
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(root.join("target"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("target"), first.join("link")).unwrap();
+        std::fs::write(second.join("real"), "").unwrap();
+        let candidates: Vec<PinCandidate> = [&first, &second]
+            .iter()
+            .map(|dir| PinCandidate {
+                path: dir.to_str().unwrap().to_string(),
+                required: false,
+            })
+            .collect();
+        let paths: Vec<String> = expand_pin_dirs(&candidates)
+            .into_iter()
+            .map(|candidate| candidate.path)
+            .collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        let at = |end: &str| paths.iter().position(|path| path.ends_with(end)).unwrap();
+        assert!(at("second/real") < at("first/link"), "{paths:?}");
     }
 }
 

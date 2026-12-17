@@ -151,6 +151,13 @@ pub fn task_dir(proc_root: &Path, pid: u32, ppid: u32) -> Option<PathBuf> {
     None
 }
 
+/// The text of `path`, with U+FFFD for what is not UTF-8. A process chooses
+/// the bytes of its own name, and `comm` and `stat` carry them.
+pub fn read_lossy(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 pub fn read_info(dir: &Path, pid: u32) -> Option<ProcInfo> {
     read_info_with(dir, pid, true, true)
 }
@@ -161,8 +168,8 @@ pub fn read_info_with(
     read_cgroup: bool,
     read_cwd_flag: bool,
 ) -> Option<ProcInfo> {
-    let comm = fs::read_to_string(dir.join("comm")).ok()?;
-    let stat = fs::read_to_string(dir.join("stat")).ok()?;
+    let comm = read_lossy(&dir.join("comm"))?;
+    let stat = read_lossy(&dir.join("stat"))?;
     let (ppid, starttime) = parse_proc_stat(&stat)?;
     let exe_base = fs::read_link(dir.join("exe"))
         .ok()
@@ -406,5 +413,23 @@ mod tests {
         assert!(read_cwd(&root, 999).is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A process names itself with `PR_SET_NAME`, in any bytes.
+    #[test]
+    fn a_comm_that_is_not_utf8_is_still_listed() {
+        let dir = std::env::temp_dir().join(format!("asprey-comm-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("comm"), b"a\xff\n").unwrap();
+        fs::write(
+            dir.join("stat"),
+            b"7 (a\xff) S 1 7 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 4242 0 0\n",
+        )
+        .unwrap();
+        let info = read_info(&dir, 7);
+        fs::remove_dir_all(&dir).unwrap();
+        let info = info.expect("listed");
+        assert_eq!((info.ppid, info.starttime), (1, 4242));
+        assert_eq!(info.comm, "a\u{fffd}");
     }
 }
