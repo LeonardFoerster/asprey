@@ -335,7 +335,7 @@ Leave these in place unless the task names them.
 - Only SIGINT runs the detach log. SIGTERM and `SIGKILL` do not. A release panic aborts and also skips the log.
 - Probes are global. The miss path does not copy user memory, and the tracepoint still runs.
 - The offset constants are the x86_64 record. A kernel whose format file disagrees refuses to attach. One whose format file happens to match on another architecture has not been validated here.
-- There is no probe for read, write, mmap, unlink, bind, or accept. There is no `sys_enter_open` and no `sched_process_exec`.
+- There is no probe for read, write, mmap, unlink, bind, or accept. The deny hooks do refuse unlink and other changes to protected entries, without an event. There is no `sys_enter_open` and no `sched_process_exec`.
 - Two daemons can attach. There is no pidfile and no exclusive lock.
 - `setrlimit(RLIMIT_MEMLOCK)` failure does not stop startup.
 - The unix deny walk is `bpf_loop`, not a byte loop. A `while` over the 108 path bytes makes `lsm_sk_connect` fail the verifier, and the process exits before it stays attached.

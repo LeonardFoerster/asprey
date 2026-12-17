@@ -705,6 +705,70 @@ pub fn lsm_symlink(ctx: LsmContext) -> i32 {
     entry_denied(new_dentry)
 }
 
+#[lsm(hook = "inode_unlink")]
+pub fn lsm_unlink(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(2);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let dentry: *const u8 = ctx.arg(1);
+    entry_denied(dentry)
+}
+
+#[lsm(hook = "inode_rmdir")]
+pub fn lsm_rmdir(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(2);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let dentry: *const u8 = ctx.arg(1);
+    entry_denied(dentry)
+}
+
+/// `file_open` refuses too late to stop a creation: by then the empty file
+/// exists.
+#[lsm(hook = "inode_create")]
+pub fn lsm_create(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(3);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let dentry: *const u8 = ctx.arg(1);
+    entry_denied(dentry)
+}
+
+#[lsm(hook = "inode_mknod")]
+pub fn lsm_mknod(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(4);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let dentry: *const u8 = ctx.arg(1);
+    entry_denied(dentry)
+}
+
+#[lsm(hook = "inode_mkdir")]
+pub fn lsm_mkdir(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(3);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let dentry: *const u8 = ctx.arg(1);
+    entry_denied(dentry)
+}
+
+/// `truncate` by path, `chmod`, and `chown` change a file without opening it.
+/// The dentry is the second argument since Linux 5.12.
+#[lsm(hook = "inode_setattr")]
+pub fn lsm_setattr(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(3);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let dentry: *const u8 = ctx.arg(1);
+    entry_denied(dentry)
+}
+
 /// `tp_fork` runs when the child already exists and cannot refuse it, and a
 /// child with no key is allowed everything. So reserve its key here, and fail
 /// the `fork` of a tracked task when the map has no room.
@@ -739,6 +803,14 @@ fn entry_denied(dentry: *const u8) -> i32 {
     if let Some(inode) = read_ptr(dentry, DENTRY_INODE_OFF) {
         if inode_denied(inode) {
             return enoent();
+        }
+    }
+    // A new entry has no inode yet, so a pinned directory is checked too.
+    if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
+        if let Some(inode) = read_ptr(parent, DENTRY_INODE_OFF) {
+            if inode_denied(inode) {
+                return enoent();
+            }
         }
     }
     finish_walk(dentry_denied(dentry))

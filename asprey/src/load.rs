@@ -80,6 +80,12 @@ const LSM_PROBES: &[(&str, &str)] = &[
     ("lsm_rename", "inode_rename"),
     ("lsm_link", "inode_link"),
     ("lsm_symlink", "inode_symlink"),
+    ("lsm_unlink", "inode_unlink"),
+    ("lsm_rmdir", "inode_rmdir"),
+    ("lsm_create", "inode_create"),
+    ("lsm_mknod", "inode_mknod"),
+    ("lsm_mkdir", "inode_mkdir"),
+    ("lsm_setattr", "inode_setattr"),
     ("lsm_task_alloc", "task_alloc"),
 ];
 
@@ -986,6 +992,58 @@ mod rename_tests {
             );
             assert_eq!(out.unwrap(), refused, "attach_lsm={attach_lsm}");
         }
+    }
+
+    /// Every way to change `path` without opening an existing file, then
+    /// whether each was refused.
+    fn changes(dir: &Path, file: &str, subdir: &str, new: &str) -> [bool; 7] {
+        use std::os::unix::fs::PermissionsExt;
+        let c_path = |name: &str| CString::new(dir.join(name).as_os_str().as_bytes()).unwrap();
+        [
+            // SAFETY: NUL-terminated paths and plain arguments.
+            unsafe { libc::truncate(c_path(file).as_ptr(), 0) } != 0,
+            std::fs::set_permissions(dir.join(file), std::fs::Permissions::from_mode(0o644))
+                .is_err(),
+            std::fs::remove_file(dir.join(file)).is_err(),
+            std::fs::remove_dir(dir.join(subdir)).is_err(),
+            std::fs::File::create(dir.join(new)).is_err(),
+            std::fs::create_dir(dir.join(format!("{new}.d"))).is_err(),
+            // SAFETY: as above.
+            unsafe { libc::mkfifo(c_path(&format!("{new}.pipe")).as_ptr(), 0o600) } != 0,
+        ]
+    }
+
+    /// Needs root and BPF LSM.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn a_protected_entry_cannot_be_changed_deleted_or_created() {
+        let dir = std::env::temp_dir().join(format!("asprey-change-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        for name in [".env", "plain"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        for name in [".env.dir", "plain.dir"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        let vault = dir.join("vault");
+
+        let mut probe = load(true).unwrap();
+        set_env_prefix_deny(&mut probe, true).unwrap();
+        fill(&mut probe, &[vault.to_str().unwrap()]);
+
+        let (protected, ordinary, pinned) = as_tracked(&mut probe, || {
+            (
+                changes(&dir, ".env", ".env.dir", ".env.new"),
+                changes(&dir, "plain", "plain.dir", "plain.new"),
+                std::fs::File::create(vault.join("added")).is_err(),
+            )
+        });
+        assert_eq!(protected, [true; 7]);
+        assert_eq!(ordinary, [false; 7]);
+        assert!(pinned);
+        // Refused before it was made, not after.
+        assert!(!dir.join(".env.new").exists() && !vault.join("added").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Needs root and BPF LSM. The thread itself is not tracked, as one
