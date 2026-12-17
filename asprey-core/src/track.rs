@@ -323,9 +323,16 @@ mod tests {
 
     #[test]
     fn membership_denies_a_degraded_root_and_allows_unrelated() {
-        assert!(!asprey_common::membership_denies(0, 0));
-        assert!(asprey_common::membership_denies(1, 0));
-        assert!(asprey_common::membership_denies(0, 1));
+        assert!(!asprey_common::membership_denies(1, 0, 0));
+        assert!(asprey_common::membership_denies(1, 1, 0));
+        assert!(asprey_common::membership_denies(1, 0, 1));
+    }
+
+    #[test]
+    fn a_degraded_root_keeps_its_files_on_a_run_that_denies_nothing() {
+        assert!(!asprey_common::membership_denies(0, 1, 0));
+        assert!(!asprey_common::membership_denies(0, 0, 1));
+        assert!(!asprey_common::membership_denies(0, 1, 1));
     }
 
     #[test]

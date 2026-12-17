@@ -75,6 +75,11 @@ static BTRFS_ROOT_OFF: u64 = 0;
 #[unsafe(no_mangle)]
 static BTRFS_ROOT_ID_OFF: u64 = 0;
 
+/// Set by the loader when the run denies something. Stealth alone also
+/// attaches hooks, and a lost insert must not make those refuse anything.
+#[unsafe(no_mangle)]
+static DENY_ARMED: u8 = 0;
+
 /// Refused lookups per inode rule. Userspace names the pinned path.
 #[map]
 static INODE_HITS: PerCpuHashMap<InodeKey, u64> =
@@ -439,7 +444,9 @@ fn prior_or_untracked(prior: i64) -> Option<i32> {
     } else {
         0
     };
-    if membership_denies(info.degraded, root_degraded) {
+    // Volatile: the loader rewrites this after the object is compiled.
+    let armed = unsafe { core::ptr::read_volatile(&DENY_ARMED) };
+    if membership_denies(armed, info.degraded, root_degraded) {
         return Some(enoent());
     }
     None

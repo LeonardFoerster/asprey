@@ -113,6 +113,8 @@ fn load_with(
     bump_nofile();
     let mut loader = EbpfLoader::new();
     loader.map_max_entries("PROC_STATE", max_tracked);
+    let armed = u8::from(attach_lsm);
+    loader.override_global("DENY_ARMED", &armed, true);
     if let Some(offsets) = &offsets {
         loader
             .override_global("SB_S_MAGIC_OFF", &offsets.s_magic, true)
@@ -948,6 +950,33 @@ mod rename_tests {
         assert!(first.is_ok(), "{first:?}");
         assert_eq!(second.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
         assert!(sum_counters(&probe.stats).unwrap().map_full > 0);
+    }
+
+    /// Needs root and BPF LSM. Stealth hooks only, as on an observe-only run.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn a_degraded_task_keeps_its_files_when_nothing_is_denied() {
+        for (attach_lsm, refused) in [(false, false), (true, true)] {
+            let mut probe = load(attach_lsm).unwrap();
+            let out = run_as_tracked(
+                &mut probe.tracked,
+                |tracked, tid| {
+                    let entry = TrackedProc {
+                        root_tgid: tid,
+                        ppid: 0,
+                        starttime: 0,
+                        degraded: 1,
+                        _pad: [0; 7],
+                    };
+                    Ok(tracked.insert(tid, entry, 0)?)
+                },
+                |tracked, tid| {
+                    let _ = tracked.remove(&tid);
+                },
+                || std::fs::File::open("/etc/hostname").is_err(),
+            );
+            assert_eq!(out.unwrap(), refused, "attach_lsm={attach_lsm}");
+        }
     }
 
     /// Needs root and BPF LSM.

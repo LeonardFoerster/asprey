@@ -154,10 +154,11 @@ pub struct TrackedProc {
     pub _pad: [u8; 7],
 }
 
-/// True when this task or its root lost a child insert.
-/// Either non-zero byte denies. Both zero allows.
-pub const fn membership_denies(own_degraded: u8, root_degraded: u8) -> bool {
-    own_degraded != 0 || root_degraded != 0
+/// True when the run denies something and this task or its root lost a child
+/// insert. `armed` is zero on a run that only observes or kills: its hooks
+/// are there for stealth, and must not take the agent's files away.
+pub const fn membership_denies(armed: u8, own_degraded: u8, root_degraded: u8) -> bool {
+    armed != 0 && (own_degraded != 0 || root_degraded != 0)
 }
 
 /// Per-CPU counters. Userspace sums them.

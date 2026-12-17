@@ -93,7 +93,7 @@ Do not add a trait for every type. `discover` already takes a `proc_root: &Path`
 
 ## Kernel path
 
-Every open, exec, connect, fork, and exit on the machine enters a probe. On a miss the probe returns. It does not copy user memory, write the ring, run policy, log, allocate, or signal. Fork and the syscall probes look up the current thread id and, when that misses and the thread is not the leader, the thread-group id. Exit looks up only the exiting tid. A non-zero `degraded` denies every LSM hook for that task and for a task whose `root_tgid` entry is degraded, with `ENOENT`. An untracked task is allowed. The leader fallback stays.
+Every open, exec, connect, fork, and exit on the machine enters a probe. On a miss the probe returns. It does not copy user memory, write the ring, run policy, log, allocate, or signal. Fork and the syscall probes look up the current thread id and, when that misses and the thread is not the leader, the thread-group id. Exit looks up only the exiting tid. On a run that denies something, a non-zero `degraded` denies every LSM hook for that task and for a task whose `root_tgid` entry is degraded, with `ENOENT`. An untracked task is allowed. The leader fallback stays.
 
 Copy user memory only after the lookup hits. Paths are at most `TARGET_LEN` (200). `sockaddr` is 16 bytes (`AF_INET`), 28 (`AF_INET6`), or 64 (`AF_UNIX`). A failed path read emits no event, does not increment `dropped`, and increments `path_fault`. Connect still emits when the family read succeeded and the rest of the copy failed. Userspace then formats `af0`, because the family was stored in `flags` and `target` stayed zero. Exit does not fall back to the leader. Only that tid is removed.
 

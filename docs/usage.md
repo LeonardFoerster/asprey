@@ -34,7 +34,7 @@ That line is the window before the first seed. An agent that starts in that wind
 
 `node`, `python`, and `agent` comms do not match. That is the catalog boundary. A Node or Python agent is out of scope until a card names it. Coverage is the executable basename list in the README, not every child of a shell.
 
-A full task map does not stop the daemon. With the deny hooks attached, `fork` and thread creation by a tracked task fail with `EAGAIN` while there is no room, and `map_full` counts them. Without the hooks, and in the rare race between two CPUs for the last slot, the child is not tracked; its tracked parent and root are marked degraded, and the hooks deny them until the root exits or the daemon restarts.
+A full task map does not stop the daemon. With the deny hooks attached, `fork` and thread creation by a tracked task fail with `EAGAIN` while there is no room, and `map_full` counts them. Without the hooks, and in the rare race between two CPUs for the last slot, the child is not tracked and its tracked parent and root are marked degraded. On a run that denies something, the hooks then refuse them until the root exits or the daemon restarts. A run that denies nothing refuses nothing.
 
 ## Boot
 
