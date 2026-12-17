@@ -80,7 +80,7 @@ Policy matches the syscall string as the process passed it. Paths are not canoni
 - A file path longer than 199 bytes is cut. A Unix socket path longer than 62 bytes is cut. `..` and paths relative to a directory fd stay as the syscall wrote them.
 - There is no probe for `read`, `write`, `mmap`, `unlink`, `bind`, or `accept`. DNS names are not recovered.
 - Coverage is the open, the exec, and the connect. A descriptor that is already open, inherited across `exec`, or passed in by an untracked process is not checked again, and no network address is denied. Metadata and port matches are detection only.
-- Nothing is pinned. While the daemon is stopped, restarting, or crashed, nothing is denied.
+- Nothing is pinned. While the daemon is stopped, restarting, or crashed, nothing is denied. The unit starts before user sessions and restarts a crash after 100 ms, and the next start logs `gap since_last_seen_ms`. Measured on one BPF LSM machine with `sudo scripts/acceptance.sh gap`: about 3.3 s from `systemctl restart` to `attached`, and about 3.5 s from `kill -9` to `attached`. The logged `gap since_last_seen_ms` was 4221 and 3490, up to a second more because the stamp is refreshed once a second. Nearly all of it is startup, not the restart delay.
 - `TRACKED` holds 16,384 thread ids. The ring is one 256 KiB buffer.
 
 More of this is in [docs/events-and-detection.md](docs/events-and-detection.md).

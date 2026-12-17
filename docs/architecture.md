@@ -207,4 +207,4 @@ Detection gaps and false positives are in [events-and-detection.md](events-and-d
 
 ## Lifetime
 
-The links belong to the daemon process and nothing is pinned under bpffs, so a stop, restart, or crash leaves the machine with no hooks until the next start. This is deliberate: a pinned LSM program with an empty `TRACKED` map would allow every call. `scripts/install.sh` covers an upgrade by attaching the new build before it restarts the service. See [usage.md](usage.md).
+The links belong to the daemon process and nothing is pinned under bpffs, so a stop, restart, or crash leaves the machine with no hooks until the next start. This is deliberate: a pinned LSM program with an empty `TRACKED` map would allow every call. `scripts/install.sh` covers an upgrade by attaching the new build before it restarts the service. The unit is `Type=notify` and ordered before user sessions, and the daemon keeps `/var/log/asprey/last-seen` so the next start can log how long nothing was attached. See [usage.md](usage.md).

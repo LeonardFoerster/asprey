@@ -1,12 +1,16 @@
 [Unit]
 Description=Asprey agent monitor
 After=local-fs.target
+Before=display-manager.service systemd-user-sessions.service
+StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
 User=root
 ExecStart=/usr/bin/asprey
 Restart=on-failure
+RestartSec=100ms
 LogsDirectory=asprey
 LimitNOFILE=8192
 

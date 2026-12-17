@@ -6,6 +6,7 @@
 
 mod load;
 mod log_out;
+mod notify;
 mod status_out;
 mod ui_log;
 
@@ -518,7 +519,12 @@ fn main() -> anyhow::Result<()> {
         probe_list(&probe.optional_attached),
         probe_list(&probe.optional_missing)
     );
+    let (mut last_seen, gap) = notify::LastSeen::open(run.log_file.as_deref());
+    if let Some(ms) = gap {
+        log::info!("gap since_last_seen_ms={ms}");
+    }
     log::info!("attached; watching for agent activity");
+    notify::ready();
     if tree.is_empty() {
         log::warn!("no process matched the selector yet; rescanning");
     }
@@ -534,6 +540,9 @@ fn main() -> anyhow::Result<()> {
     );
 
     while running.load(Ordering::SeqCst) {
+        if let Some(stamp) = last_seen.as_mut() {
+            stamp.touch(Instant::now());
+        }
         let mut drained = false;
         let mut board_dirty = false;
         let mut board_urgent = false;
@@ -843,6 +852,9 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    if let Some(stamp) = last_seen.as_mut() {
+        stamp.flush();
+    }
     drop(finish_status);
     // Counters and `detaching` print on the primary screen. The sheen
     // thread is joined before that restore.

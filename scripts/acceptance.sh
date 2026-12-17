@@ -4,6 +4,7 @@
 # nothing. Not part of check.sh. No file contents are printed.
 #   sudo ./scripts/acceptance.sh root    # from a shell Asprey does not track
 #   ./scripts/acceptance.sh agent        # from inside a tracked agent session
+#   sudo ./scripts/acceptance.sh gap     # restart and kill -9, prints each gap
 # Not covered: a forced map_full, which needs a test build.
 set -uo pipefail
 
@@ -119,8 +120,51 @@ agent)
   fi
   journal_has_no_paths
   ;;
+gap)
+  if [[ "$(id -u)" -ne 0 ]]; then
+    echo "run the gap column with sudo" >&2
+    exit 2
+  fi
+  now_ms() { date +%s%3N; }
+  # Waits for the `attached` line of a new invocation, and prints its journal.
+  wait_new_attach() { # old_invocation
+    local invocation journal
+    for _ in $(seq 1 100); do
+      invocation=$(systemctl show -p InvocationID --value asprey.service)
+      if [[ -n "$invocation" && "$invocation" != "$1" ]]; then
+        journal=$(journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager 2>/dev/null)
+        if [[ "$journal" == *'attached; watching'* ]]; then
+          printf '%s\n' "$journal"
+          return 0
+        fi
+      fi
+      sleep 0.05
+    done
+    return 1
+  }
+  measure() { # label action...
+    local label=$1 old start journal end gapline
+    shift
+    old=$(systemctl show -p InvocationID --value asprey.service)
+    start=$(now_ms)
+    "$@"
+    if journal=$(wait_new_attach "$old"); then
+      end=$(now_ms)
+      gapline=$(grep -o 'gap since_last_seen_ms=[0-9]*' <<<"$journal" | tail -1)
+      report ok "$label: ${gapline:-no gap line}; wall ms from action to attached: $((end - start))"
+      if [[ $((end - start)) -gt 5000 ]]; then
+        report FAIL "$label: took more than 5000 ms"
+      fi
+    else
+      report FAIL "$label: asprey.service did not attach again"
+    fi
+  }
+  measure "systemctl restart" systemctl restart asprey.service
+  pid=$(systemctl show -p MainPID --value asprey.service)
+  measure "kill -9 $pid" kill -9 "$pid"
+  ;;
 *)
-  echo "usage: $0 root|agent" >&2
+  echo "usage: $0 root|agent|gap" >&2
   exit 2
   ;;
 esac

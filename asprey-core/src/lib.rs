@@ -12,6 +12,7 @@ mod discover;
 mod enforce;
 mod exceptions;
 mod identity;
+mod lastseen;
 mod layout;
 mod observe;
 mod pins;
@@ -51,6 +52,7 @@ pub use enforce::{
 };
 pub use exceptions::{ProjectException, soften_excepted};
 pub use identity::{format_identity_line, gnu_build_id, sha256_hex};
+pub use lastseen::{LAST_SEEN_PATH, format_stamp, gap_ms, parse_stamp};
 pub use layout::{
     BtrfsOffsets, btrfs_offsets, validate_deny_layout, validate_extended_layout,
     validate_trace_formats,

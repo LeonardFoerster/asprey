@@ -70,8 +70,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# `systemctl restart` of a Type=simple unit returns before the probes attach,
-# so read this start's own journal for the line.
+# The unit is Type=notify, so `systemctl restart` returns once the daemon sends
+# READY=1. A bridge is Type=simple and returns at once. Read this start's own
+# journal for the `attached` line in both cases.
 wait_attached() {
   local unit=$1 invocation journal
   for _ in $(seq 1 120); do
