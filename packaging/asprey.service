@@ -8,6 +8,7 @@ User=root
 ExecStart=/usr/bin/asprey
 Restart=on-failure
 LogsDirectory=asprey
+LimitNOFILE=8192
 
 [Install]
 WantedBy=multi-user.target

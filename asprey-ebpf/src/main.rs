@@ -646,6 +646,68 @@ pub fn lsm_ptrace(ctx: LsmContext) -> i32 {
     enoent()
 }
 
+/// A second name for a protected object would open it under a name no rule
+/// matches, so a tracked task may not rename or link one.
+#[lsm(hook = "inode_rename")]
+pub fn lsm_rename(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(4);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let old_dentry: *const u8 = ctx.arg(1);
+    source_denied(old_dentry)
+}
+
+#[lsm(hook = "inode_link")]
+pub fn lsm_link(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(3);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let old_dentry: *const u8 = ctx.arg(0);
+    source_denied(old_dentry)
+}
+
+#[inline(always)]
+fn source_denied(dentry: *const u8) -> i32 {
+    if let Some(inode) = read_ptr(dentry, DENTRY_INODE_OFF) {
+        if inode_denied(inode) {
+            return enoent();
+        }
+    }
+    finish_walk(dentry_denied(dentry))
+}
+
+/// The name walk for a hook that gets a dentry and no mount. It stops at the
+/// root of that filesystem.
+#[inline(never)]
+fn dentry_denied(start: *const u8) -> u8 {
+    if start.is_null() {
+        return WALK_ALLOW;
+    }
+    let env_prefix = prefix_env_armed();
+    let mut dentry = start;
+    let mut steps = 0;
+    while steps < WALK_MAX {
+        if name_denied(dentry, env_prefix) {
+            return WALK_DENY;
+        }
+        let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) else {
+            return WALK_ALLOW;
+        };
+        if parent == dentry {
+            return WALK_ALLOW;
+        }
+        dentry = parent;
+        steps += 1;
+    }
+    if asprey_common::WALK_EXHAUSTED_DENIES {
+        WALK_CAP
+    } else {
+        WALK_ALLOW
+    }
+}
+
 fn file_denied(file: *const u8) -> u8 {
     if file.is_null() {
         return WALK_ALLOW;

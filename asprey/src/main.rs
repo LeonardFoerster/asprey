@@ -893,11 +893,12 @@ fn operator_homes() -> Vec<String> {
 
 fn log_inode_fill(fill: &load::InodeFill) {
     log::info!(
-        "inodes inserted={} skipped={} dropped={} removed={} sha256={}",
+        "inodes inserted={} skipped={} dropped={} removed={} retained={} sha256={}",
         fill.inserted,
         fill.skipped,
         fill.dropped,
         fill.removed,
+        fill.retained,
         fill.sha256
     );
     if fill.ambiguous > 0 {
@@ -909,8 +910,14 @@ fn log_inode_fill(fill: &load::InodeFill) {
 }
 
 /// A change in any of these logs the fill and runs the self-check again.
-fn fill_counts(fill: &load::InodeFill) -> (usize, usize, usize, usize) {
-    (fill.inserted, fill.skipped, fill.dropped, fill.removed)
+fn fill_counts(fill: &load::InodeFill) -> (usize, usize, usize, usize, usize) {
+    (
+        fill.inserted,
+        fill.skipped,
+        fill.dropped,
+        fill.removed,
+        fill.retained,
+    )
 }
 
 /// Where the pinned paths of refusals go. The journal gets the key alone,
@@ -983,6 +990,8 @@ fn self_check(probe: &mut Probe, home: Option<&str>) {
     let pinned: Vec<(asprey_common::InodeKey, String)> = probe
         .pinned
         .iter()
+        // A renamed file is not at its pinned path any more.
+        .filter(|(key, _)| !probe.moved.contains(key))
         .map(|(key, path)| (*key, path.clone()))
         .collect();
     let paths: Vec<String> = pinned.iter().map(|(_, path)| path.clone()).collect();
@@ -1015,7 +1024,7 @@ fn refresh_inode_pins(
     home: Option<&str>,
     deny_names: &[String],
     policy: &Policy,
-    last: &mut (usize, usize, usize, usize),
+    last: &mut (usize, usize, usize, usize, usize),
 ) {
     let report = prepare_pin_report(home, deny_names, policy);
     if report.missing_required {

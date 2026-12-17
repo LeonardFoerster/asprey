@@ -8,15 +8,19 @@
 
 use std::collections::{HashMap as StdHashMap, HashSet};
 use std::ffi::CString;
+use std::fs::{File, OpenOptions};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use asprey_common::{
-    BTRFS_SUPER_MAGIC, Counters, DENY_KEY_LEN, InodeKey, StealthConfig, TrackedProc,
+    BTRFS_SUPER_MAGIC, Counters, DENY_KEY_LEN, InodeKey, MAX_DENY_INODES, StealthConfig,
+    TrackedProc,
 };
 use asprey_core::{
-    BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, new_hits, pin_list_sha256, stale_keys,
-    superblock_dev, validate_deny_layout, validate_extended_layout,
+    BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, new_hits, pin_list_sha256, retained_keys,
+    stale_keys, superblock_dev, validate_deny_layout, validate_extended_layout,
 };
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya::programs::{Lsm, TracePoint};
@@ -36,6 +40,11 @@ pub struct Probe {
     /// The pinned path behind each key, for the denial report.
     pub pinned: StdHashMap<InodeKey, String>,
     hits_seen: StdHashMap<InodeKey, u64>,
+    /// An `O_PATH` descriptor for each pinned inode. It tells a renamed file
+    /// from a deleted one, and keeps the inode number from being reused.
+    held: StdHashMap<InodeKey, File>,
+    /// Keys whose pinned path is gone while the file still exists.
+    pub moved: HashSet<InodeKey>,
     pub stealth: Array<MapData, StealthConfig>,
     pub stats: PerCpuArray<MapData, Counters>,
     pub events: RingBuf<MapData>,
@@ -65,6 +74,8 @@ const LSM_PROBES: &[(&str, &str)] = &[
     ("lsm_exec", "bprm_check_security"),
     ("lsm_conn", "socket_connect"),
     ("lsm_ptrace", "ptrace_access_check"),
+    ("lsm_rename", "inode_rename"),
+    ("lsm_link", "inode_link"),
 ];
 
 const STEALTH_LSM_PROBES: &[(&str, &str)] = &[
@@ -94,6 +105,7 @@ fn load_with(attach_lsm: bool, offsets: Option<BtrfsOffsets>) -> anyhow::Result<
         bpf_lsm_ready()
     };
     bump_memlock();
+    bump_nofile();
     let mut loader = EbpfLoader::new();
     if let Some(offsets) = &offsets {
         loader
@@ -228,6 +240,8 @@ fn load_with(attach_lsm: bool, offsets: Option<BtrfsOffsets>) -> anyhow::Result<
         subvol_keys: offsets.is_some(),
         pinned: StdHashMap::new(),
         hits_seen: StdHashMap::new(),
+        held: StdHashMap::new(),
+        moved: HashSet::new(),
         stealth,
         stats,
         events,
@@ -356,8 +370,10 @@ pub struct InodeFill {
     pub inserted: usize,
     pub skipped: usize,
     pub dropped: usize,
-    /// Keys removed because no pin produces them now.
+    /// Keys removed because no pin produces them and the file is gone.
     pub removed: usize,
+    /// Keys kept for a file that was renamed away from its pinned path.
+    pub retained: usize,
     /// btrfs pins keyed without a subvolume ID. Each can also refuse a file
     /// with the same inode number in another subvolume.
     pub ambiguous: usize,
@@ -411,11 +427,19 @@ fn identity(path: &Path) -> std::io::Result<Identity> {
     })
 }
 
-/// The key the probe would build for `path`, and whether it is ambiguous.
-fn inode_key(mountinfo: &str, path: &str, subvol_keys: bool) -> Option<(InodeKey, bool)> {
+/// The key the probe would build for `path`, whether it is ambiguous, and a
+/// descriptor on that inode. The descriptor is opened first and the key is
+/// read through it, so both name the same file.
+fn inode_key(mountinfo: &str, path: &str, subvol_keys: bool) -> Option<(InodeKey, bool, File)> {
     let real = std::fs::canonicalize(path).ok()?;
     let dev = superblock_dev(mountinfo, real.to_str()?)?;
-    let found = identity(&real).ok()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH)
+        .open(&real)
+        .ok()?;
+    let through = format!("/proc/self/fd/{}", file.as_raw_fd());
+    let found = identity(through.as_ref()).ok()?;
     let subvol = if subvol_keys { found.subvol } else { 0 };
     let key = InodeKey {
         dev,
@@ -423,13 +447,14 @@ fn inode_key(mountinfo: &str, path: &str, subvol_keys: bool) -> Option<(InodeKey
         ino: found.ino,
         subvol,
     };
-    Some((key, found.btrfs && subvol == 0))
+    Some((key, found.btrfs && subvol == 0, file))
 }
 
-/// Make `INODE_RULES` match `report.insert`: remove keys that are no longer
-/// pinned, then insert. A metadata miss is a race after `present_pins` and
-/// counts as a skip. An error returns here and does not name the path. The
-/// caller refuses to attach on startup. A refresh logs and keeps running.
+/// Make `INODE_RULES` match `report.insert`, plus the files that were pinned
+/// before and have since been renamed: remove keys that are neither, then
+/// insert. A metadata miss is a race after `present_pins` and counts as a
+/// skip. An error returns here and does not name the path. The caller refuses
+/// to attach on startup. A refresh logs and keeps running.
 pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<InodeFill> {
     let mut skipped = report.skipped;
     let mut ambiguous = 0usize;
@@ -437,22 +462,31 @@ pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<Inod
         .map_err(|err| anyhow::anyhow!("read /proc/self/mountinfo: {err}. Refusing to attach"))?;
     let mut wanted = Vec::with_capacity(report.insert.len());
     let mut pinned = StdHashMap::new();
+    let mut opened = StdHashMap::new();
     for path in &report.insert {
-        let Some((key, unsure)) = inode_key(&mountinfo, path, probe.subvol_keys) else {
+        let Some((key, unsure, file)) = inode_key(&mountinfo, path, probe.subvol_keys) else {
             skipped += 1;
             continue;
         };
         ambiguous += usize::from(unsure);
         wanted.push(key);
         pinned.entry(key).or_insert_with(|| path.clone());
+        opened.insert(key, file);
     }
-    let keep: HashSet<InodeKey> = wanted.iter().copied().collect();
+    let planned: HashSet<InodeKey> = wanted.iter().copied().collect();
+    let links: Vec<(InodeKey, u64)> = probe
+        .held
+        .iter()
+        .map(|(key, file)| (*key, file.metadata().map_or(0, |meta| meta.nlink())))
+        .collect();
+    let retained = retained_keys(&links, &planned);
+    let keep: HashSet<InodeKey> = planned.iter().chain(&retained).copied().collect();
     let in_map = probe
         .inodes
         .keys()
         .collect::<Result<Vec<_>, _>>()
         .map_err(|err| anyhow::anyhow!("list deny inodes: {err}"))?;
-    // Removal first, so a full map has room. Wanted keys are never removed.
+    // Removal first, so a full map has room. Kept keys are never removed.
     let stale = stale_keys(&in_map, &keep);
     for key in &stale {
         probe
@@ -463,18 +497,38 @@ pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<Inod
         let _ = probe.inode_hits.remove(key);
         probe.hits_seen.remove(key);
     }
-    for key in &wanted {
+    // Retained keys go first. A planned one that no longer fits beside them
+    // is dropped, from the tail.
+    let mut inserted = HashSet::new();
+    let mut dropped = report.dropped;
+    for key in retained.iter().chain(&wanted) {
+        if inserted.len() >= MAX_DENY_INODES as usize && !inserted.contains(key) {
+            dropped += 1;
+            continue;
+        }
         probe
             .inodes
             .insert(key, 1u8, 0)
             .map_err(|err| anyhow::anyhow!("insert deny inode: {err}. Refusing to attach"))?;
+        inserted.insert(*key);
     }
+    for key in &retained {
+        if let Some(file) = probe.held.remove(key) {
+            opened.insert(*key, file);
+        }
+        if let Some(path) = probe.pinned.get(key) {
+            pinned.insert(*key, path.clone());
+        }
+    }
+    probe.held = opened;
     probe.pinned = pinned;
+    probe.moved = retained.iter().copied().collect();
     Ok(InodeFill {
-        inserted: wanted.len(),
+        inserted: inserted.len(),
         skipped,
-        dropped: report.dropped,
+        dropped,
         removed: stale.len(),
+        retained: retained.len(),
         ambiguous,
         sha256: pin_list_sha256(&report.insert),
     })
@@ -615,6 +669,27 @@ pub fn sum_counters(stats: &PerCpuArray<MapData, Counters>) -> anyhow::Result<Co
     Ok(total)
 }
 
+/// One descriptor per pinned inode needs more than the usual soft limit.
+fn bump_nofile() {
+    const WANT: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls get a valid pointer to one `rlimit`.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 || limit.rlim_cur >= WANT {
+        return;
+    }
+    limit.rlim_cur = WANT;
+    limit.rlim_max = limit.rlim_max.max(WANT);
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        log::warn!(
+            "setrlimit(RLIMIT_NOFILE) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+}
+
 fn bump_memlock() {
     let limit = libc::rlimit {
         rlim_cur: libc::RLIM_INFINITY,
@@ -686,9 +761,93 @@ mod btrfs_tests {
             assert_eq!(denials.len(), 1);
             assert_eq!(&denials[0].2, pinned);
 
-            // A pin that goes away stops refusing.
+            // A file that still exists stays refused when its pin goes away.
             pin(&mut probe, other);
-            assert_eq!(refused(&mut probe, &[pinned, other]), [false, true]);
+            assert_eq!(refused(&mut probe, &[pinned, other]), [true, true]);
         }
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    fn fill(probe: &mut Probe, paths: &[&str]) -> InodeFill {
+        let report = PinReport {
+            insert: paths.iter().map(|path| path.to_string()).collect(),
+            skipped: 0,
+            dropped: 0,
+            missing_required: false,
+        };
+        fill_inodes(probe, &report).unwrap()
+    }
+
+    /// Run `work` on a thread that the hooks treat as an agent.
+    fn as_tracked<T: Send>(probe: &mut Probe, work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            let (tid_out, tid_in) = std::sync::mpsc::channel();
+            let (go_out, go_in) = std::sync::mpsc::channel::<()>();
+            let worker = scope.spawn(move || {
+                // SAFETY: gettid has no arguments and cannot fail.
+                let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+                tid_out.send(tid).unwrap();
+                go_in.recv().unwrap();
+                work()
+            });
+            let tid = tid_in.recv().unwrap();
+            let entry = TrackedProc {
+                root_tgid: tid,
+                ppid: 0,
+                starttime: 0,
+                degraded: 0,
+                _pad: [0; 7],
+            };
+            probe.tracked.insert(tid, entry, 0).unwrap();
+            go_out.send(()).unwrap();
+            let out = worker.join().unwrap();
+            let _ = probe.tracked.remove(&tid);
+            out
+        })
+    }
+
+    /// Needs root and BPF LSM.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn a_protected_file_cannot_be_renamed_into_reach() {
+        let dir = std::env::temp_dir().join(format!("asprey-rename-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("vault")).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let (secret, env, plain) = (at("vault/secret"), at(".env"), at("plain"));
+        for path in [&secret, &env, &plain] {
+            std::fs::write(path, b"x").unwrap();
+        }
+
+        let mut probe = load(true).unwrap();
+        set_env_prefix_deny(&mut probe, true).unwrap();
+        fill(&mut probe, &[&secret]);
+
+        let moved = at("moved");
+        let results = as_tracked(&mut probe, || {
+            [
+                std::fs::rename(&secret, &moved).is_err(),
+                std::fs::hard_link(&secret, &moved).is_err(),
+                std::fs::rename(&env, at("env-copy")).is_err(),
+                std::fs::hard_link(&env, at("env-link")).is_err(),
+                std::fs::rename(&plain, at("plain-moved")).is_err(),
+            ]
+        });
+        assert_eq!(results, [true, true, true, true, false]);
+
+        // Someone untracked moves the parent directory. The pin follows.
+        std::fs::rename(at("vault"), at("elsewhere")).unwrap();
+        assert_eq!(fill(&mut probe, &[]).retained, 1);
+        let renamed = at("elsewhere/secret");
+        assert!(as_tracked(&mut probe, || std::fs::File::open(&renamed).is_err()));
+
+        // A deleted file loses its key.
+        std::fs::remove_file(&renamed).unwrap();
+        let after = fill(&mut probe, &[]);
+        assert_eq!((after.retained, after.removed), (0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

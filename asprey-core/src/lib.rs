@@ -53,8 +53,8 @@ pub use observe::{
     EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
 };
 pub use pins::{
-    PinCandidate, PinReport, new_hits, pin_list_sha256, plan_pin_candidates, select_pins,
-    stale_keys, superblock_dev,
+    PinCandidate, PinReport, new_hits, pin_list_sha256, plan_pin_candidates, retained_keys,
+    select_pins, stale_keys, superblock_dev,
 };
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,

@@ -75,7 +75,7 @@ asprey       →  asprey-common, asprey-core, aya, libc, clap
 | `/proc` scan and the selector | `asprey-core/src/discover.rs` |
 | Built-in agent catalog for `--auto`, and which installed paths count | `asprey-core/src/agents.rs` (`include_known_agents`, `installed_agents`). The daemon ORs the catalog into the selector, lists `PATH` and `$HOME/.local/bin`, and writes the stderr lines. |
 | Keep, stamp, and remove for one `TRACKED` value or one seed, and whether a summed counter moved up | `asprey-core/src/track.rs` (`plan_reconcile`, `plan_sync_seed`, `counter_advanced`). The daemon applies the plan and writes the stderr line. After each ring drain it exits when `map_full` moves up. |
-| Which inodes to pin | `asprey-core/src/pins.rs` (`plan_pin_candidates`, `select_pins`, `pin_list_sha256`). The daemon stats, expands one directory level, and writes `INODE_RULES`. A refresh removes keys that are no longer pinned. |
+| Which inodes to pin | `asprey-core/src/pins.rs` (`plan_pin_candidates`, `select_pins`, `pin_list_sha256`). The daemon stats, expands one directory level, and writes `INODE_RULES`. A refresh removes a key that is no longer planned only when its file is deleted (`retained_keys`). |
 | sockaddr formatting | `asprey-core/src/decode.rs` |
 | Tracefs offset check and the deny-hook BTF offsets | `asprey-core/src/layout.rs` |
 | Whether a resolved action becomes a kill | `asprey-core/src/enforce.rs` |

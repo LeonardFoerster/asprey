@@ -172,6 +172,17 @@ pub fn superblock_dev(mountinfo: &str, path: &str) -> Option<u32> {
     best.map(|(_, dev)| dev)
 }
 
+/// Keys to keep although no current pin produces them: their file still has
+/// a name, so it was renamed and not deleted. `links` pairs each held key
+/// with its link count.
+pub fn retained_keys(links: &[(InodeKey, u64)], planned: &HashSet<InodeKey>) -> Vec<InodeKey> {
+    links
+        .iter()
+        .filter(|(key, count)| *count > 0 && !planned.contains(key))
+        .map(|(key, _)| *key)
+        .collect()
+}
+
 /// Keys in the map that no current pin produces.
 pub fn stale_keys(in_map: &[InodeKey], wanted: &HashSet<InodeKey>) -> Vec<InodeKey> {
     in_map
@@ -330,6 +341,13 @@ mod tests {
         let wanted = HashSet::from([key(258, 256)]);
         let in_map = [key(258, 256), key(257, 256)];
         assert_eq!(stale_keys(&in_map, &wanted), vec![key(257, 256)]);
+    }
+
+    #[test]
+    fn a_renamed_file_is_retained_and_a_deleted_one_is_not() {
+        let planned = HashSet::from([key(1, 1)]);
+        let links = [(key(1, 1), 1), (key(1, 2), 1), (key(1, 3), 0)];
+        assert_eq!(super::retained_keys(&links, &planned), vec![key(1, 2)]);
     }
 
     #[test]
