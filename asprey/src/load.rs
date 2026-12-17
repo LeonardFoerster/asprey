@@ -775,14 +775,17 @@ fn bump_memlock() {
 mod btrfs_tests {
     use super::*;
 
-    fn pin(probe: &mut Probe, path: &str) {
+    /// Plan `path` alone. Returns the keys in the map and how many of them are
+    /// retained.
+    fn pin(probe: &mut Probe, path: &str) -> (usize, usize) {
         let report = PinReport {
             insert: vec![path.to_string()],
             skipped: 0,
             dropped: 0,
             missing_required: false,
         };
-        assert_eq!(fill_inodes(probe, &report).unwrap().inserted, 1);
+        let fill = fill_inodes(probe, &report).unwrap();
+        (fill.inserted, fill.retained)
     }
 
     /// Whether a tracked thread is refused each path.
@@ -816,20 +819,20 @@ mod btrfs_tests {
 
             // Without subvolume IDs the other file is refused too: the bug.
             let mut probe = load_with(true, None, MAX_TRACKED).unwrap();
-            pin(&mut probe, pinned);
+            assert_eq!(pin(&mut probe, pinned), (1, 0));
             assert_eq!(refused(&mut probe, &[pinned, other]), [true, true]);
             drop(probe);
 
             let mut probe = load(true).unwrap();
             assert!(probe.subvol_keys, "no btrfs offsets in vmlinux BTF");
-            pin(&mut probe, pinned);
+            assert_eq!(pin(&mut probe, pinned), (1, 0));
             assert_eq!(refused(&mut probe, &[pinned, other]), [true, false]);
             let denials = inode_denials(&mut probe).unwrap();
             assert_eq!(denials.len(), 1);
             assert_eq!(&denials[0].2, pinned);
 
             // A file that still exists stays refused when its pin goes away.
-            pin(&mut probe, other);
+            assert_eq!(pin(&mut probe, other), (2, 1));
             assert_eq!(refused(&mut probe, &[pinned, other]), [true, true]);
         }
     }
