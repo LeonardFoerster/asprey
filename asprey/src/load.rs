@@ -573,36 +573,62 @@ pub fn probe_as_tracked(
     probe: &mut Probe,
     paths: &[String],
 ) -> anyhow::Result<Vec<Option<std::io::Error>>> {
-    use std::sync::mpsc::channel;
-    let (tid_out, tid_in) = channel();
-    let (go_out, go_in) = channel::<()>();
-    std::thread::scope(|scope| {
-        let worker = scope.spawn(move || {
-            // SAFETY: gettid has no arguments and cannot fail.
-            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
-            if tid_out.send(tid).is_err() || go_in.recv().is_err() {
-                return Vec::new();
-            }
+    run_as_tracked(
+        &mut probe.tracked,
+        |tracked, tid| {
+            let entry = TrackedProc {
+                root_tgid: tid,
+                ppid: 0,
+                starttime: 0,
+                degraded: 0,
+                _pad: [0; 7],
+            };
+            Ok(tracked.insert(tid, entry, 0)?)
+        },
+        // The exit probe removes the key too.
+        |tracked, tid| {
+            let _ = tracked.remove(&tid);
+        },
+        || {
             paths
                 .iter()
                 .map(|path| std::fs::metadata(path).err())
                 .collect()
+        },
+    )
+}
+
+/// Run `work` on its own thread between `register` and `unregister` of its
+/// thread id. When `register` fails, `work` does not run and the error is
+/// returned.
+fn run_as_tracked<M, T: Send>(
+    table: &mut M,
+    register: impl FnOnce(&mut M, u32) -> anyhow::Result<()>,
+    unregister: impl FnOnce(&mut M, u32),
+    work: impl FnOnce() -> T + Send,
+) -> anyhow::Result<T> {
+    use std::sync::mpsc::channel;
+    std::thread::scope(|scope| {
+        let (tid_out, tid_in) = channel();
+        // Owned by this closure, so an early return drops it and the worker
+        // stops waiting. The scope joins the worker before it returns.
+        let (go_out, go_in) = channel::<()>();
+        let worker = scope.spawn(move || {
+            // SAFETY: gettid has no arguments and cannot fail.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+            if tid_out.send(tid).is_err() || go_in.recv().is_err() {
+                return None;
+            }
+            Some(work())
         });
         let tid = tid_in.recv()?;
-        let entry = TrackedProc {
-            root_tgid: tid,
-            ppid: 0,
-            starttime: 0,
-            degraded: 0,
-            _pad: [0; 7],
-        };
-        probe.tracked.insert(tid, entry, 0)?;
+        register(table, tid)?;
         let sent = go_out.send(());
-        let results = worker.join();
-        // The exit probe removes the key too.
-        let _ = probe.tracked.remove(&tid);
+        let out = worker.join();
+        unregister(table, tid);
         sent?;
-        results.map_err(|_| anyhow::anyhow!("self-check thread panicked"))
+        out.map_err(|_| anyhow::anyhow!("self-check thread panicked"))?
+            .ok_or_else(|| anyhow::anyhow!("self-check thread did not run"))
     })
 }
 
@@ -789,6 +815,23 @@ mod btrfs_tests {
             pin(&mut probe, other);
             assert_eq!(refused(&mut probe, &[pinned, other]), [true, true]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tracked_thread_tests {
+    use super::run_as_tracked;
+
+    /// A full task map refuses the insert. That must be an error, not a wait.
+    #[test]
+    fn a_refused_registration_returns_instead_of_hanging() {
+        let (done, wait) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let out = run_as_tracked(&mut (), |_, _| anyhow::bail!("map full"), |_, _| {}, || ());
+            done.send(out.map_err(|err| err.to_string()))
+        });
+        let out = wait.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(out, Ok(Err("map full".to_string())));
     }
 }
 
