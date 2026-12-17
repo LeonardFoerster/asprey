@@ -19,8 +19,9 @@ use asprey_common::{
     StealthConfig, TrackedProc,
 };
 use asprey_core::{
-    BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, insert_order, new_hits, pin_list_sha256,
-    retained_keys, stale_keys, superblock_dev, validate_deny_layout, validate_extended_layout,
+    BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, held_first, insert_order, link_only_keys,
+    new_hits, pin_list_sha256, retained_keys, stale_keys, superblock_dev, validate_deny_layout,
+    validate_extended_layout,
 };
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya::programs::{Lsm, TracePoint};
@@ -45,6 +46,8 @@ pub struct Probe {
     held: StdHashMap<InodeKey, File>,
     /// Keys whose pinned path is gone while the file still exists.
     pub moved: HashSet<InodeKey>,
+    /// Keys only ever pinned through a symlinked child. They are not retained.
+    link_only: HashSet<InodeKey>,
     pub stealth: Array<MapData, StealthConfig>,
     pub stats: PerCpuArray<MapData, Counters>,
     pub events: RingBuf<MapData>,
@@ -250,6 +253,7 @@ fn load_with(
         hits_seen: StdHashMap::new(),
         held: StdHashMap::new(),
         moved: HashSet::new(),
+        link_only: HashSet::new(),
         stealth,
         stats,
         events,
@@ -495,13 +499,16 @@ pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<Inod
         pinned.entry(key).or_insert_with(|| path.clone());
         opened.insert(key, file);
     }
+    let held: HashSet<InodeKey> = probe.held.keys().copied().collect();
+    let link_only = link_only_keys(&linked, &firm, &held, &probe.link_only);
+    held_first(&mut linked, &held);
     let planned: HashSet<InodeKey> = firm.iter().chain(&linked).copied().collect();
     let links: Vec<(InodeKey, u64)> = probe
         .held
         .iter()
         .map(|(key, file)| (*key, file.metadata().map_or(0, |meta| meta.nlink())))
         .collect();
-    let mut retained = retained_keys(&links, &planned);
+    let mut retained = retained_keys(&links, &planned, &probe.link_only);
     let (order, over) = insert_order(&firm, &retained, &linked, MAX_DENY_INODES as usize);
     let keep: HashSet<InodeKey> = order.iter().copied().collect();
     retained.retain(|key| keep.contains(key));
@@ -538,6 +545,7 @@ pub fn fill_inodes(probe: &mut Probe, report: &PinReport) -> anyhow::Result<Inod
             pinned.insert(*key, path.clone());
         }
     }
+    probe.link_only = link_only;
     probe.held = opened;
     probe.pinned = pinned;
     probe.moved = retained.iter().copied().collect();

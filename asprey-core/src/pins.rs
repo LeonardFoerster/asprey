@@ -181,13 +181,41 @@ pub fn superblock_dev(mountinfo: &str, path: &str) -> Option<u32> {
     best.map(|(_, dev)| dev)
 }
 
+/// Keys that have only ever been pinned through a symlinked child. `held` are
+/// the keys pinned before this fill and `before` the previous answer: a key
+/// once pinned as itself stays off the list, although a link now reaches it.
+pub fn link_only_keys(
+    linked: &[InodeKey],
+    firm: &[InodeKey],
+    held: &HashSet<InodeKey>,
+    before: &HashSet<InodeKey>,
+) -> HashSet<InodeKey> {
+    let firm: HashSet<InodeKey> = firm.iter().copied().collect();
+    linked
+        .iter()
+        .filter(|key| !firm.contains(key) && (before.contains(key) || !held.contains(key)))
+        .copied()
+        .collect()
+}
+
+/// Put the keys that are already pinned first, keeping the order otherwise.
+/// Links added since the last fill then cannot take the room of earlier ones.
+pub fn held_first(linked: &mut [InodeKey], held: &HashSet<InodeKey>) {
+    linked.sort_by_key(|key| !held.contains(key));
+}
+
 /// Keys to keep although no current pin produces them: their file still has
 /// a name, so it was renamed and not deleted. `links` pairs each held key
-/// with its link count.
-pub fn retained_keys(links: &[(InodeKey, u64)], planned: &HashSet<InodeKey>) -> Vec<InodeKey> {
+/// with its link count. A `link_only` key is not kept: anyone who can write a
+/// pinned directory can make one and remove the link again.
+pub fn retained_keys(
+    links: &[(InodeKey, u64)],
+    planned: &HashSet<InodeKey>,
+    link_only: &HashSet<InodeKey>,
+) -> Vec<InodeKey> {
     links
         .iter()
-        .filter(|(key, count)| *count > 0 && !planned.contains(key))
+        .filter(|(key, count)| *count > 0 && !planned.contains(key) && !link_only.contains(key))
         .map(|(key, _)| *key)
         .collect()
 }
@@ -196,8 +224,7 @@ pub fn retained_keys(links: &[(InodeKey, u64)], planned: &HashSet<InodeKey>) -> 
 ///
 /// `firm` are the current pins of explicit paths and real directory children,
 /// `linked` the current pins reached through a symlinked child. A retained key
-/// only takes room that `firm` leaves: anyone can make a key stay retained by
-/// pointing a link at their own file and removing it again.
+/// only takes room that `firm` leaves.
 pub fn insert_order(
     firm: &[InodeKey],
     retained: &[InodeKey],
@@ -397,7 +424,43 @@ mod tests {
     fn a_renamed_file_is_retained_and_a_deleted_one_is_not() {
         let planned = HashSet::from([key(1, 1)]);
         let links = [(key(1, 1), 1), (key(1, 2), 1), (key(1, 3), 0)];
-        assert_eq!(super::retained_keys(&links, &planned), vec![key(1, 2)]);
+        assert_eq!(
+            super::retained_keys(&links, &planned, &HashSet::new()),
+            vec![key(1, 2)]
+        );
+    }
+
+    #[test]
+    fn a_removed_link_leaves_no_retained_key_behind() {
+        let (real, junk) = (key(1, 1), key(1, 9));
+        let none = HashSet::new();
+        // The junk link appears, then is still there on the next fill.
+        let first = super::link_only_keys(&[junk], &[real], &HashSet::from([real]), &none);
+        let held = HashSet::from([real, junk]);
+        let second = super::link_only_keys(&[junk], &[real], &held, &first);
+        assert_eq!(second, HashSet::from([junk]));
+        // Removed: its target still exists, and the key still goes.
+        let links = [(junk, 1)];
+        assert!(super::retained_keys(&links, &HashSet::from([real]), &second).is_empty());
+    }
+
+    #[test]
+    fn a_file_once_pinned_as_itself_is_not_link_only() {
+        let moved = key(1, 2);
+        let held = HashSet::from([moved]);
+        let only = super::link_only_keys(&[moved], &[], &held, &HashSet::new());
+        assert!(only.is_empty());
+    }
+
+    #[test]
+    fn a_new_link_does_not_take_the_room_of_an_earlier_one() {
+        let (earlier, junk) = (key(1, 1), key(1, 9));
+        let mut linked = [junk, earlier];
+        super::held_first(&mut linked, &HashSet::from([earlier]));
+        assert_eq!(
+            super::insert_order(&[], &[], &linked, 1),
+            (vec![earlier], 1)
+        );
     }
 
     #[test]
