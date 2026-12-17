@@ -28,18 +28,29 @@ const MAX_LINKS: usize = 40;
 /// `fchmod`ed: a device or a pipe keeps its mode. A pipe with no reader is an
 /// error, not a wait.
 pub fn open_private_event_log(path: &Path) -> Result<File, String> {
+    open_log(path, link_trusted)
+}
+
+/// Whether to follow a link, from its owner and its directory's owner and mode.
+type LinkTrust = fn(u32, u32, u32) -> bool;
+
+/// [`open_private_event_log`] with the link rule chosen by the caller, so a
+/// test can follow a link that it made itself.
+fn open_log(path: &Path, trusted: LinkTrust) -> Result<File, String> {
     let shown = path.display();
     let parent = sealable_parent(path);
     let name = path
         .file_name()
         .ok_or_else(|| format!("open {shown}: the path does not name a file"))?;
-    let (dir, file, by_descriptor) = open_in_parent(path.parent(), name, parent.is_some())
-        .map_err(|err| format!("open {shown}: {err}"))?;
+    let (asked, dir, file, by_descriptor) =
+        open_in_parent(path.parent(), name, parent.is_some(), trusted)
+            .map_err(|err| format!("open {shown}: {err}"))?;
 
     if let Some(parent) = parent
         && parent.file_name().is_some_and(|name| name == "asprey")
     {
-        let sealed = reopen_dir(&dir).map_err(|err| format!("open {}: {err}", parent.display()))?;
+        let sealed =
+            reopen_dir(&asked).map_err(|err| format!("open {}: {err}", parent.display()))?;
         fchmod(&sealed, 0o700, parent)?;
     }
 
@@ -84,21 +95,28 @@ fn sealable_parent(path: &Path) -> Option<&Path> {
 
 /// Walk `parent` one component at a time, holding each directory, so nothing
 /// that was checked can be swapped before it is used. Then open `name` in it.
-/// Returns that directory, the file, and whether a `/proc` descriptor link led
-/// to the file. Missing directories are made when `create` is set.
+/// Returns the directory `parent` names, the directory that holds the file,
+/// which differs when `name` is a link, the file, and whether a `/proc`
+/// descriptor link led to it. Missing directories are made when `create` is set.
 fn open_in_parent(
     parent: Option<&Path>,
     name: &OsStr,
     create: bool,
-) -> io::Result<(File, File, bool)> {
+    trusted: LinkTrust,
+) -> io::Result<(File, File, File, bool)> {
     let parent = parent.unwrap_or(Path::new(""));
     let start = if parent.is_absolute() { "/" } else { "." };
     let mut dir = open_at(None, OsStr::new(start), libc::O_PATH | libc::O_DIRECTORY)?;
     let mut rest: VecDeque<OsString> = components(parent);
     rest.push_back(name.to_os_string());
     let mut links = 0;
+    let mut asked = None;
     while let Some(part) = rest.pop_front() {
         let last = rest.is_empty();
+        // The first time only `name` is left, `dir` is what `parent` named.
+        if last && asked.is_none() {
+            asked = Some(dir.try_clone()?);
+        }
         let entry = match open_at(Some(&dir), &part, libc::O_PATH | libc::O_NOFOLLOW) {
             Ok(entry) => Some(entry),
             Err(err) if err.kind() == io::ErrorKind::NotFound && last => None,
@@ -113,7 +131,7 @@ fn open_in_parent(
             && meta.file_type().is_symlink()
         {
             let holder = dir.metadata()?;
-            if !link_trusted(meta.uid(), holder.uid(), holder.mode()) {
+            if !trusted(meta.uid(), holder.uid(), holder.mode()) {
                 return Err(Error::other(
                     "refusing to follow a symlink that is not root's",
                 ));
@@ -126,7 +144,7 @@ fn open_in_parent(
             // which has no path. Only the kernel can follow it.
             if last && on_procfs(&dir)? {
                 let file = open_at(Some(&dir), &part, LOG_FLAGS)?;
-                return Ok((dir, file, true));
+                return Ok((asked.map_or_else(|| dir.try_clone(), Ok)?, dir, file, true));
             }
             let target = read_link_of(link)?;
             if target.is_absolute() {
@@ -138,7 +156,7 @@ fn open_in_parent(
         } else if last {
             let flags = LOG_FLAGS | libc::O_CREAT | libc::O_NOFOLLOW;
             let file = open_at(Some(&dir), &part, flags)?;
-            return Ok((dir, file, false));
+            return Ok((asked.map_or_else(|| dir.try_clone(), Ok)?, dir, file, false));
         } else {
             // Not a directory fails at the next step.
             dir = entry.ok_or_else(|| Error::from_raw_os_error(libc::ENOENT))?;
@@ -514,6 +532,25 @@ mod tests {
         let mut got = [0; 5];
         read.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"line\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `asprey/events.json -> /dev/null` must not chmod `/dev`.
+    #[test]
+    fn a_followed_log_link_tightens_the_asked_directory_and_not_the_target() {
+        let root = scratch();
+        let (asked, target) = (root.join("asprey"), root.join("target"));
+        for dir in [&asked, &target] {
+            fs::create_dir(dir).unwrap();
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = asked.join("events.json");
+        std::os::unix::fs::symlink(target.join("events.log"), &path).unwrap();
+
+        super::open_log(&path, |_, _, _| true).unwrap();
+
+        assert_eq!(mode_of(&target), 0o755);
+        assert_eq!(mode_of(&asked), 0o700);
         let _ = fs::remove_dir_all(&root);
     }
 
