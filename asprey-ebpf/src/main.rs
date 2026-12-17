@@ -660,7 +660,9 @@ pub fn lsm_ptrace(ctx: LsmContext) -> i32 {
 }
 
 /// A second name for a protected object would open it under a name no rule
-/// matches, so a tracked task may not rename or link one.
+/// matches, so a tracked task may not rename or link one. Nor may it put its
+/// own file in a protected place, so the new name is checked too. That
+/// refuses an atomic write onto a denied name.
 #[lsm(hook = "inode_rename")]
 pub fn lsm_rename(ctx: LsmContext) -> i32 {
     let prior: i64 = ctx.arg(4);
@@ -668,7 +670,11 @@ pub fn lsm_rename(ctx: LsmContext) -> i32 {
         return code;
     }
     let old_dentry: *const u8 = ctx.arg(1);
-    source_denied(old_dentry)
+    let new_dentry: *const u8 = ctx.arg(3);
+    if entry_denied(old_dentry) != 0 {
+        return enoent();
+    }
+    entry_denied(new_dentry)
 }
 
 #[lsm(hook = "inode_link")]
@@ -678,7 +684,22 @@ pub fn lsm_link(ctx: LsmContext) -> i32 {
         return code;
     }
     let old_dentry: *const u8 = ctx.arg(0);
-    source_denied(old_dentry)
+    let new_dentry: *const u8 = ctx.arg(2);
+    if entry_denied(old_dentry) != 0 {
+        return enoent();
+    }
+    entry_denied(new_dentry)
+}
+
+/// A link at a protected name sends whoever reads it to the agent's file.
+#[lsm(hook = "inode_symlink")]
+pub fn lsm_symlink(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(3);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let new_dentry: *const u8 = ctx.arg(1);
+    entry_denied(new_dentry)
 }
 
 /// `tp_fork` runs when the child already exists and cannot refuse it, and a
@@ -711,7 +732,7 @@ fn eagain() -> i32 {
 }
 
 #[inline(always)]
-fn source_denied(dentry: *const u8) -> i32 {
+fn entry_denied(dentry: *const u8) -> i32 {
     if let Some(inode) = read_ptr(dentry, DENTRY_INODE_OFF) {
         if inode_denied(inode) {
             return enoent();

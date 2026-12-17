@@ -79,6 +79,7 @@ const LSM_PROBES: &[(&str, &str)] = &[
     ("lsm_ptrace", "ptrace_access_check"),
     ("lsm_rename", "inode_rename"),
     ("lsm_link", "inode_link"),
+    ("lsm_symlink", "inode_symlink"),
     ("lsm_task_alloc", "task_alloc"),
 ];
 
@@ -1011,6 +1012,19 @@ mod rename_tests {
                 std::fs::rename(&env, at("env-copy")).is_err(),
                 std::fs::hard_link(&env, at("env-link")).is_err(),
                 std::fs::rename(&plain, at("plain-moved")).is_err(),
+            ]
+        });
+        assert_eq!(results, [true, true, true, true, false]);
+
+        // Nor may the agent's own file take a protected name.
+        std::fs::write(&plain, b"x").unwrap();
+        let results = as_tracked(&mut probe, || {
+            [
+                std::fs::rename(&plain, &secret).is_err(),
+                std::fs::rename(&plain, &env).is_err(),
+                std::fs::hard_link(&plain, at(".env.new")).is_err(),
+                std::os::unix::fs::symlink(&plain, at(".env.link")).is_err(),
+                std::os::unix::fs::symlink(&plain, at("plain-link")).is_err(),
             ]
         });
         assert_eq!(results, [true, true, true, true, false]);
