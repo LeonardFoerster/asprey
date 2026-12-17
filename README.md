@@ -4,7 +4,7 @@
 
 # Asprey
 
-Asprey is a small Linux monitor I wrote while learning eBPF. It follows an AI coding agent and the processes that agent starts, logs exec, open, and connect as JSON, and can block or stop a sensitive access. A process that never matches the selector, and whose ancestor never matches, is not watched. A full track map exits the daemon instead of leaving that tree allowed.
+Asprey is a Linux monitor following an AI coding agent and the processes that agent starts, logs exec, open, and connect as JSON, and can block or stop a sensitive access. A process that never matches the selector, and whose ancestor never matches, is not watched. A full track map exits the daemon instead of leaving that tree allowed.
 
 It is a student project for `x86_64` Linux, version `0.2.0`, written in Rust with [Aya](https://aya-rs.dev/). Attaching the probes needs root. It watches those syscalls and records the path or address. It does not open the file or look at its contents.
 
