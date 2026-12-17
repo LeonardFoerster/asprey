@@ -43,7 +43,9 @@ pub use discover::{
     ProcInfo, Selector, TrackedSeed, list_briefs, list_briefs_for, parse_proc_stat, read_cwd,
     read_info, read_info_with, select_tree, task_dir,
 };
-pub use enforce::{EnforceAction, EnforceGate, enforce_gate, enforcement_action};
+pub use enforce::{
+    EnforceAction, EnforceGate, enforce_gate, enforcement_action, event_start_ticks,
+};
 pub use identity::{format_identity_line, gnu_build_id, sha256_hex};
 pub use layout::{
     BtrfsOffsets, btrfs_offsets, validate_deny_layout, validate_extended_layout,

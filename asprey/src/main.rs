@@ -10,7 +10,7 @@ mod status_out;
 mod ui_log;
 
 use std::io::{self, BufWriter, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process;
@@ -27,13 +27,13 @@ use asprey_core::{
     StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
     alerts_include_medium, apply_agent_file, counter_advanced, deny_names, deny_rules_from_policy,
     enabled_agent_ids, enforce_gate, enforcement_action, env_prefix_deny_enabled, event_from_bytes,
-    format_denied_line, format_detection_line, format_enforced_fallback_line, format_enforced_line,
-    format_identity_line, gnu_build_id, include_known_agents, install_boot_file, installed_agents,
-    interpret, known_agent_ids, list_briefs_for, load_boot_config, merge_installed,
-    open_private_event_log, parse_agents, parse_proc_stat, plan_pin_candidates, plan_reconcile,
-    plan_sync_seed, read_cwd, read_info_with, read_install_entries, record_component_match,
-    resolve, resolve_event, seed_agents, select_pins, select_tree, task_dir, to_json_line,
-    validate_trace_formats,
+    event_start_ticks, format_denied_line, format_detection_line, format_enforced_fallback_line,
+    format_enforced_line, format_identity_line, gnu_build_id, include_known_agents,
+    install_boot_file, installed_agents, interpret, known_agent_ids, list_briefs_for,
+    load_boot_config, merge_installed, open_private_event_log, parse_agents, parse_proc_stat,
+    plan_pin_candidates, plan_reconcile, plan_sync_seed, read_cwd, read_info_with,
+    read_install_entries, record_component_match, resolve, resolve_event, seed_agents, select_pins,
+    select_tree, task_dir, to_json_line, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -535,7 +535,13 @@ fn main() -> anyhow::Result<()> {
                 let mut enforced = "";
                 let blocked = match enforcement_action(decision.action) {
                     Some(EnforceAction::Terminate) => {
-                        match terminate_group(&mut probe, proc_root, event.pid, our_pid) {
+                        match terminate_group(
+                            &mut probe,
+                            proc_root,
+                            event.pid,
+                            our_pid,
+                            event.ts_ns,
+                        ) {
                             Ok(()) => {
                                 enforced = "kill";
                                 metrics.enforced = metrics.enforced.wrapping_add(1);
@@ -1182,19 +1188,41 @@ fn terminate_group(
     proc_root: &Path,
     pid: u32,
     our_pid: u32,
+    event_ns: u64,
 ) -> Result<(), String> {
     let expected = match probe.tracked.get(&pid, 0) {
         Ok(info) => info.starttime,
+        // The exit probe removes the key.
         Err(aya::maps::MapError::KeyNotFound) => {
-            return Err("starttime not stamped".to_string());
+            return Err("process already exited".to_string());
         }
         Err(_) => return Err("map-read".to_string()),
     };
+    // Opened before the checks, so the signal goes to the process they saw.
+    // SAFETY: plain integer arguments. The result is checked.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    if fd < 0 {
+        return Err(format!("pidfd_open: {}", io::Error::last_os_error()));
+    }
+    // SAFETY: `fd` is a new descriptor that nothing else owns.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let live = live_starttime(proc_root, pid);
-    if let EnforceGate::Skip(reason) = enforce_gate(pid, our_pid, expected, live) {
+    // SAFETY: takes no arguments that could be invalid.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(100);
+    let happened = event_start_ticks(event_ns, mono_ns(), clock_ns(libc::CLOCK_BOOTTIME), ticks);
+    if let EnforceGate::Skip(reason) = enforce_gate(pid, our_pid, expected, live, happened) {
         return Err(reason.to_string());
     }
-    let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    // SAFETY: a live pidfd, a signal number, no siginfo, no flags.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0,
+        )
+    };
     if rc != 0 {
         return Err(format!("kill: {}", io::Error::last_os_error()));
     }
@@ -1366,11 +1394,15 @@ fn flat(text: &str) -> String {
 }
 
 fn mono_ns() -> u64 {
+    clock_ns(libc::CLOCK_MONOTONIC)
+}
+
+fn clock_ns(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+    if unsafe { libc::clock_gettime(clock, &mut ts) } != 0 {
         return 0;
     }
     (ts.tv_sec as u64)

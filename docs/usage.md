@@ -364,26 +364,27 @@ Each event is decided on its own. A failed kill does not clear `--enforce`. The 
 enforced fallback=alert-only reason=… pid=… tid=… ppid=… comm=… ts_ns=…
 ```
 
-The daemon skips the signal in these cases. A missing `TRACKED` key and any other map error return before `enforce_gate`. A stored starttime of 0 is skipped by the gate after the protected-pid and daemon checks:
+The daemon skips the signal in these cases:
 
 | Condition | `reason` after `flat` |
 | --- | --- |
-| the `TRACKED` key is missing | `starttime_not_stamped` |
+| the `TRACKED` key is missing | `process_already_exited` |
 | the map read fails for another reason | `map-read` |
-| `pid` is 0 or 1, and the key was read | `refusing_to_signal_a_protected_pid` |
-| `pid` is the daemon, and the key was read | `refusing_to_signal_the_daemon` |
-| that key's starttime is 0 | `starttime_not_stamped` |
-| `TRACKED` has a non-zero starttime for that pid and `/proc/<pid>/stat` is missing | `process_already_exited` |
-| that starttime differs from `/proc/<pid>/stat` | `pid_was_reused` |
-| `kill` returns an error | `kill:_` plus the OS error |
+| `pidfd_open` fails | `pidfd_open:_` plus the OS error |
+| `pid` is 0 or 1 | `refusing_to_signal_a_protected_pid` |
+| `pid` is the daemon | `refusing_to_signal_the_daemon` |
+| `/proc/<pid>/stat` cannot be read | `process_already_exited` |
+| the stored starttime is non-zero and differs from `/proc/<pid>/stat` | `pid_was_reused` |
+| the stored starttime is 0 and the process started after the event | `pid_was_reused` |
+| the signal fails | `kill:_` plus the OS error |
 
-Starttime comes from the `TRACKED` entry keyed by the thread-group id. Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. The `/proc` compare still runs when the stored starttime is non-zero. Pid `1` and the daemon's pid stay refused. A missing key is refused before those checks. Custom `rules` and `files` may still say `kill`.
+A process the agent has just forked has starttime 0 until the next scan. It is still signalled when `/proc` shows that it started no later than the event. The signal goes through a `pidfd` opened before that check, so it cannot reach a later process with the same pid. Custom `rules` and `files` may still say `kill`.
 
 ### Known limitations
 
 - The signal is sent when the ring record is read. The open, exec, or connect has usually already finished. The process is stopped. The syscall is not undone.
 - Enforcement sees the same syscall string as detection. A symlink, `..`, a directory file descriptor, a truncated path, or an abstract unix socket that does not match the lists is not killed. A read of a file that is already open is not an event.
-- Starttime `0`, a missing `TRACKED` key, and a map read error do not signal. The `/proc` compare still runs when the stored starttime is non-zero. The `/proc` read and the `kill` are separate calls, so a pid can still be reused after that check passes.
+- A process that exited before its event was read is not signalled, and what it did is not undone.
 - The JSON line records `enforced` as `kill` or `skipped`. It does not record the skip reason. The stderr `enforced` line does.
 - `scripts/smoke.sh` does not pass `--enforce`. It checks observation only.
 

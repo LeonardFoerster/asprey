@@ -33,14 +33,18 @@ pub enum EnforceGate {
 }
 
 /// `expected_starttime` is the `/proc` starttime stored for this pid.
-/// Zero means the scan has not stamped it yet, so the gate does not signal.
-/// A non-zero value always compares `/proc`. `live_starttime` is `None`
-/// when `/proc/<pid>/stat` cannot be read.
+/// `live_starttime` is `None` when `/proc/<pid>/stat` cannot be read.
+///
+/// Zero means the scan has not stamped the key, as for a process the agent
+/// has just forked. `event_ticks` is when the event happened, in the same
+/// ticks as a starttime. The process that made the event started no later
+/// than that, and a reuse of its pid started after it.
 pub fn enforce_gate(
     pid: u32,
     our_pid: u32,
     expected_starttime: u64,
     live_starttime: Option<u64>,
+    event_ticks: u64,
 ) -> EnforceGate {
     if pid <= 1 {
         return EnforceGate::Skip("refusing to signal a protected pid");
@@ -48,18 +52,32 @@ pub fn enforce_gate(
     if pid == our_pid {
         return EnforceGate::Skip("refusing to signal the daemon");
     }
-    // An unstamped key cannot tell this pid from a reuse. Do not signal.
-    if expected_starttime == 0 {
-        return EnforceGate::Skip("starttime not stamped");
-    }
-    match live_starttime {
-        None => return EnforceGate::Skip("process already exited"),
-        Some(actual) if actual != expected_starttime => {
-            return EnforceGate::Skip("pid was reused");
-        }
-        Some(_) => {}
+    let Some(actual) = live_starttime else {
+        return EnforceGate::Skip("process already exited");
+    };
+    let same = if expected_starttime == 0 {
+        actual <= event_ticks
+    } else {
+        actual == expected_starttime
+    };
+    if !same {
+        return EnforceGate::Skip("pid was reused");
     }
     EnforceGate::Kill
+}
+
+/// A probe's `CLOCK_MONOTONIC` stamp in `/proc` starttime ticks, which count
+/// from boot and include suspend. `monotonic_ns` and `boottime_ns` are the
+/// two clocks now.
+pub fn event_start_ticks(
+    event_ns: u64,
+    monotonic_ns: u64,
+    boottime_ns: u64,
+    ticks_per_second: u64,
+) -> u64 {
+    let suspended = boottime_ns.saturating_sub(monotonic_ns);
+    let since_boot = u128::from(event_ns) + u128::from(suspended);
+    (since_boot * u128::from(ticks_per_second) / 1_000_000_000) as u64
 }
 
 #[cfg(test)]
@@ -142,33 +160,50 @@ mod tests {
     #[test]
     fn gate_refuses_protected_and_reused_pids() {
         assert_eq!(
-            enforce_gate(0, 50, 0, None),
+            enforce_gate(0, 50, 0, None, 100),
             EnforceGate::Skip("refusing to signal a protected pid")
         );
         assert_eq!(
-            enforce_gate(1, 50, 0, None),
+            enforce_gate(1, 50, 0, None, 100),
             EnforceGate::Skip("refusing to signal a protected pid")
         );
         assert_eq!(
-            enforce_gate(50, 50, 9, Some(9)),
+            enforce_gate(50, 50, 9, Some(9), 100),
             EnforceGate::Skip("refusing to signal the daemon")
         );
         assert_eq!(
-            enforce_gate(80, 50, 9, None),
+            enforce_gate(80, 50, 9, None, 100),
             EnforceGate::Skip("process already exited")
         );
         assert_eq!(
-            enforce_gate(80, 50, 9, Some(10)),
+            enforce_gate(80, 50, 9, Some(10), 100),
             EnforceGate::Skip("pid was reused")
         );
-        assert_eq!(enforce_gate(80, 50, 9, Some(9)), EnforceGate::Kill);
+        assert_eq!(enforce_gate(80, 50, 9, Some(9), 100), EnforceGate::Kill);
+    }
+
+    /// The fork probe stores starttime 0 until the next scan.
+    #[test]
+    fn gate_kills_an_unstamped_process_that_is_old_enough_for_the_event() {
+        assert_eq!(enforce_gate(80, 50, 0, Some(99), 100), EnforceGate::Kill);
+        assert_eq!(enforce_gate(80, 50, 0, Some(100), 100), EnforceGate::Kill);
         assert_eq!(
-            enforce_gate(80, 50, 0, None),
-            EnforceGate::Skip("starttime not stamped")
+            enforce_gate(80, 50, 0, Some(101), 100),
+            EnforceGate::Skip("pid was reused")
         );
         assert_eq!(
-            enforce_gate(80, 50, 0, Some(9)),
-            EnforceGate::Skip("starttime not stamped")
+            enforce_gate(80, 50, 0, None, 100),
+            EnforceGate::Skip("process already exited")
+        );
+    }
+
+    #[test]
+    fn event_ticks_count_the_time_suspended() {
+        use super::event_start_ticks;
+        // 2 s on the probe clock, after 5 s asleep, at 100 ticks a second.
+        assert_eq!(
+            event_start_ticks(2_000_000_000, 3_000_000_000, 8_000_000_000, 100),
+            700
         );
     }
 }
