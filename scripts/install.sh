@@ -81,6 +81,7 @@ wait_attached() {
       # SIGPIPE, and pipefail makes the match count as a failure.
       journal=$(run_root journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager)
       if [[ "$journal" == *'attached; watching'* ]]; then
+        attached_journal=$journal
         return 0
       fi
     fi
@@ -128,6 +129,8 @@ if ! wait_attached asprey.service; then
   fi
   exit 1
 fi
+# The daemon names each path class the boot file leaves unblocked.
+grep 'no longer blocked' <<<"$attached_journal" >&2 || true
 # The service has attached. Every bridge, this run's or an older one, goes.
 if [[ "$bridged" -eq 1 ]]; then
   run_root systemctl stop 'asprey-bridge*.service'

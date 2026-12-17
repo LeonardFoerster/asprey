@@ -22,18 +22,19 @@ use std::time::{Duration, Instant};
 use asprey_common::{PENDING_FORK_BIT, TrackedProc, kind_name};
 use asprey_core::{
     AGENTS_CONFIG_PATH, AgentBoard, AgentFile, BOOT_CONFIG_PATH, BoardEvent, EmitMode,
-    EnforceAction, EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource,
-    ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusCursor,
-    StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
-    alerts_include_medium, apply_agent_file, counter_advanced, deny_names, deny_rules_from_policy,
-    enabled_agent_ids, enforce_gate, enforcement_action, env_prefix_deny_enabled, event_from_bytes,
-    event_start_ticks, format_denied_line, format_detection_line, format_enforced_fallback_line,
-    format_enforced_line, format_identity_line, gnu_build_id, include_known_agents,
-    install_boot_file, installed_agents, interpret, known_agent_ids, list_briefs_for,
-    load_boot_config, merge_installed, open_private_event_log, parse_agents, parse_proc_stat,
-    plan_pin_candidates, plan_reconcile, plan_sync_seed, read_cwd, read_info_with,
-    read_install_entries, read_lossy, record_component_match, resolve, resolve_event, seed_agents,
-    select_pins, select_tree, task_dir, to_json_line, validate_trace_formats,
+    EnforceAction, EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, PathPins, Policy,
+    PolicySource, ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity,
+    StatusCursor, StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence,
+    agents_to_json, alerts_include_medium, apply_agent_file, boot_policy, check_config,
+    counter_advanced, deny_names, deny_rules_from_policy, enabled_agent_ids, enforce_gate,
+    enforcement_action, env_prefix_deny_enabled, event_from_bytes, event_start_ticks,
+    format_denied_line, format_detection_line, format_enforced_fallback_line, format_enforced_line,
+    format_identity_line, gnu_build_id, include_known_agents, install_boot_file, installed_agents,
+    interpret, known_agent_ids, list_briefs_for, load_boot_config, merge_installed,
+    open_private_event_log, parse_agents, parse_config, parse_proc_stat, plan_pin_candidates,
+    plan_reconcile, plan_sync_seed, read_cwd, read_info_with, read_install_entries, read_lossy,
+    record_component_match, resolve, resolve_event, seed_agents, select_pins, select_tree,
+    task_dir, to_json_line, unblocked_path_classes, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -127,6 +128,12 @@ enum Cmd {
     InstallBoot {
         /// YAML to parse before any write.
         path: PathBuf,
+    },
+    /// Show what a boot file would block. Loads nothing. Exits 1 when that is
+    /// less than the built-in lists, and 2 when the daemon would refuse it.
+    CheckConfig {
+        /// The boot file. Defaults to /etc/asprey/config.yml.
+        path: Option<PathBuf>,
     },
 }
 
@@ -229,6 +236,38 @@ fn write_private_file(path: &Path, body: &str) -> io::Result<()> {
     file.write_all(body.as_bytes())
 }
 
+/// Print the report on stdout and return the exit status.
+fn check_config_command(path: Option<&Path>) -> i32 {
+    // A named file must exist. A missing default file is what the daemon
+    // replaces with the compiled example.
+    let file = path.unwrap_or(Path::new(BOOT_CONFIG_PATH));
+    let read = std::fs::read_to_string(file);
+    let loaded = match (path, read) {
+        (Some(_), Err(err)) => Err(format!("read {}: {err}", file.display())),
+        (Some(_), Ok(text)) => {
+            parse_config(&text).map_err(|err| format!("parse {}: {err}", file.display()))
+        }
+        (None, read) => load_boot_config(read).map(|boot| {
+            if boot.from_example {
+                println!("{BOOT_CONFIG_PATH} is missing; checking the compiled example");
+            }
+            boot.config
+        }),
+    };
+    match loaded.and_then(check_config) {
+        Ok(report) => {
+            for line in report.lines() {
+                println!("{line}");
+            }
+            i32::from(report.exit_status())
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            2
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     let opt = Opt::parse();
     mask_process_identity();
@@ -240,6 +279,7 @@ fn main() -> anyhow::Result<()> {
             install_boot_file(&text, Path::new("/etc/asprey")).map_err(anyhow::Error::msg)?;
             return Ok(());
         }
+        Some(Cmd::CheckConfig { path }) => process::exit(check_config_command(path.as_deref())),
         None => {}
     }
     let flags = flag_set(&opt);
@@ -320,12 +360,10 @@ fn main() -> anyhow::Result<()> {
         PolicySource::Inline(policy) => policy.clone(),
         PolicySource::Builtin => Policy::builtin(),
     };
-    if from_boot && run.actions.is_none() {
-        // The file's rules are the only component source. A `policy:` section
-        // or `--policy` cannot put this list back. Basenames, suffixes, and
-        // the other lists stay. An `actions` run keeps the lists: each class
-        // matches the policy entry of the same name.
-        policy.sensitive_components.clear();
+    // Without `actions`, neither a `policy:` section nor `--policy` can put
+    // the component list back beside the file's `rules`.
+    if from_boot {
+        policy = boot_policy(policy, run.actions.as_ref());
     }
     if !from_boot {
         if run.enforce {
@@ -400,12 +438,21 @@ fn main() -> anyhow::Result<()> {
             .map_err(|err| anyhow::anyhow!("{err}. Refusing to attach"))?;
     // The prefix compare lives in the LSM hooks. Arming the map without
     // those programs would leave a prefix-only deny as a no-op.
-    let mut probe = load::load(!deny_names.is_empty() || env_prefix)?;
+    let denies_names = !deny_names.is_empty() || env_prefix;
+    let path_pins = PathPins::for_run(run.actions.as_ref(), denies_names);
+    if let Some(actions) = &run.actions {
+        for (class, action) in unblocked_path_classes(actions) {
+            log::warn!(
+                "actions.{class} is {}: its paths are no longer blocked. Set it to deny to block them",
+                action.as_str()
+            );
+        }
+    }
+    let mut probe = load::load(denies_names || path_pins.any())?;
     load::set_env_prefix_deny(&mut probe, env_prefix)?;
     let path_rules = load::fill_deny(&mut probe, &deny_names)?;
     let home = std::env::var("HOME").ok();
-    let enforcing = !deny_names.is_empty() || env_prefix;
-    let report = prepare_pin_report(home.as_deref(), &deny_names, &policy, enforcing);
+    let report = prepare_pin_report(home.as_deref(), &deny_names, &policy, path_pins);
     if report.missing_required {
         anyhow::bail!("required deny inode was not pinned. Refusing to attach");
     }
@@ -444,7 +491,7 @@ fn main() -> anyhow::Result<()> {
     });
     let mut ui_status_cursor = StatusCursor::default();
     let mut stealth_tui_pid: Option<u32> = None;
-    let mode = dashboard_mode(&run, !deny_names.is_empty() || env_prefix);
+    let mode = dashboard_mode(&run, denies_names || path_pins.any());
     let mut board = AgentBoard::with_mode(Duration::from_millis(status_hold_ms), mode);
     let mut status_refresh = status
         .as_ref()
@@ -740,7 +787,7 @@ fn main() -> anyhow::Result<()> {
                 home.as_deref(),
                 &deny_names,
                 &policy,
-                enforcing,
+                path_pins,
                 &mut last_inodes,
             );
             next_discover = Instant::now() + discover_every;
@@ -873,7 +920,7 @@ fn prepare_pin_report(
     home: Option<&str>,
     deny_names: &[String],
     policy: &Policy,
-    enforcing: bool,
+    path_pins: PathPins,
 ) -> asprey_core::PinReport {
     let candidates = plan_pin_candidates(
         home,
@@ -881,7 +928,7 @@ fn prepare_pin_report(
         deny_names,
         &policy.sensitive_suffixes,
         &policy.sensitive_component_paths,
-        enforcing,
+        path_pins,
     );
     let expanded = load::expand_pin_dirs(&candidates);
     let present = load::present_pins(&expanded);
@@ -1037,10 +1084,10 @@ fn refresh_inode_pins(
     home: Option<&str>,
     deny_names: &[String],
     policy: &Policy,
-    enforcing: bool,
+    path_pins: PathPins,
     last: &mut (usize, usize, usize, usize, usize),
 ) {
-    let report = prepare_pin_report(home, deny_names, policy, enforcing);
+    let report = prepare_pin_report(home, deny_names, policy, path_pins);
     if report.missing_required {
         log::error!("inode pin required path missing");
     }

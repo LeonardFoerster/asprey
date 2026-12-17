@@ -5,6 +5,7 @@
 mod agents;
 mod board;
 mod channel;
+mod check;
 mod config;
 mod decode;
 mod discover;
@@ -34,6 +35,7 @@ pub use channel::{
     format_denied_line, format_detection_line, format_enforced_fallback_line, format_enforced_line,
     open_private_event_log,
 };
+pub use check::{CheckReport, boot_policy, check_config};
 pub use config::{
     BOOT_CONFIG_PATH, EXAMPLE_CONFIG, FileConfig, FlagSet, LoadedBoot, PolicySource, ResolvedRun,
     install_boot_file, load_boot_config, parse_config, resolve,
@@ -55,8 +57,9 @@ pub use observe::{
     EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
 };
 pub use pins::{
-    PinCandidate, PinReport, held_first, insert_order, link_only_keys, new_hits, pin_list_sha256,
-    plan_pin_candidates, retained_keys, select_pins, stale_keys, superblock_dev,
+    PathPins, PinCandidate, PinReport, held_first, insert_order, link_only_keys, new_hits,
+    pin_list_sha256, plan_pin_candidates, retained_keys, select_pins, stale_keys, superblock_dev,
+    unblocked_path_classes,
 };
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,

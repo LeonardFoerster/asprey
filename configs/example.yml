@@ -23,8 +23,8 @@ actions:
   sensitive_components: deny
   sensitive_component_prefixes: deny
   sensitive_basenames: deny
-  sensitive_suffixes: log
-  sensitive_component_paths: log
+  sensitive_suffixes: deny
+  sensitive_component_paths: deny
   unexpected_exec: log
   metadata_endpoint: log
   unusual_connect: log
@@ -60,11 +60,14 @@ files:
   - path: "service-account.json"
     action: deny
 # Detection lists. Equal to Policy::builtin() until this file is edited.
-# This section replaces the compiled lists. It does not merge. An actions
+# This section adds to the compiled lists, so deleting a line here changes
+# nothing. To drop a built-in entry, name it under `remove:` with its list
+# name. `replace: true` uses only what is listed here. An actions
 # run keeps sensitive_components, so a name added there is denied. That
 # denies the directory of that name and files opened inside it. A denied
 # basename is an exact PATH_RULES key. .env is not inserted. A suffix or
-# a component path on this file is log.
+# a component path on this file is deny, which
+# the inode pins enforce.
 policy:
   sensitive_components:
     - ".ssh"

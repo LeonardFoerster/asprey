@@ -184,9 +184,9 @@ pub fn resolve_action(
 
 /// One action for each detection class.
 ///
-/// `deny` is valid on `sensitive_components`, `sensitive_basenames`, and
-/// `sensitive_component_prefixes` when every prefix is `.env`. The other
-/// five classes are `kill` or `log`. `enforce` is not an input.
+/// `deny` is valid on the five `sensitive_` classes, and on
+/// `sensitive_component_prefixes` only when every prefix is `.env`. The other
+/// three classes are `kill` or `log`. `enforce` is not an input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DetectionActions {
     pub sensitive_components: RuleAction,
@@ -244,7 +244,19 @@ pub fn resolve_event(
             },
         };
     };
-    let matched = matching_class(hit, actions);
+    // A denied path class is enforced by inode pins alone, and the matcher
+    // cannot tell whether one covers this path. The event is logged, and
+    // `inode_deny` reports what was refused.
+    let mut event = *actions;
+    for action in [
+        &mut event.sensitive_suffixes,
+        &mut event.sensitive_component_paths,
+    ] {
+        if *action == RuleAction::Deny {
+            *action = RuleAction::Log;
+        }
+    }
+    let matched = matching_class(hit, &event);
     let mut decision = RuleDecision {
         action: matched.map(|(action, _)| action),
         component_hit: false,
@@ -924,5 +936,26 @@ mod tests {
         assert!(
             env_prefix_deny_enabled(Some(&actions), &policy.sensitive_component_prefixes).unwrap()
         );
+    }
+
+    /// A suffix also matches paths that no pin covers, so the event line must
+    /// not say the call was refused. `inode_deny` reports real refusals.
+    #[test]
+    fn a_denied_path_class_does_not_claim_the_event_was_refused() {
+        let actions = DetectionActions {
+            sensitive_components: RuleAction::Deny,
+            sensitive_component_prefixes: RuleAction::Deny,
+            sensitive_basenames: RuleAction::Deny,
+            sensitive_suffixes: RuleAction::Deny,
+            sensitive_component_paths: RuleAction::Deny,
+            unexpected_exec: RuleAction::Log,
+            metadata_endpoint: RuleAction::Log,
+            unusual_connect: RuleAction::Log,
+        };
+        for target in ["/tmp/x/etc/shadow", "/home/a/.config/gh/hosts.yml"] {
+            let hit = Policy::builtin().detection_hit(KIND_OPEN, target);
+            let decision = resolve_event(KIND_OPEN, target, hit, Some(&actions), &[], &[]);
+            assert_eq!(decision.action, Some(RuleAction::Log), "{target}");
+        }
     }
 }

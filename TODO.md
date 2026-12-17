@@ -141,11 +141,127 @@ A later change compiles `configs/example.yml` and uses it when `/etc/asprey/conf
 
 **Non-goals.** Enabling the service. A policy language, merging rules, new probes, or a kernel deny.
 
+### 5. `policy:` adds to the built-in lists
+
+- [x] Done. The six new `policy_` tests in `config.rs` passed. `./scripts/check.sh` exited 0 (220 tests) and did not build `asprey` or `asprey-ebpf`. `cargo test -p asprey` passed 4, with 7 root tests ignored.
+
+**Use case.** When an operator adds one name in `policy:`, every built-in name stays protected, because today the section replaces the lists and a list that is left out becomes empty.
+
+**Layer.** `asprey-core`, docs, `configs`.
+
+**May touch.**
+
+- `asprey-core/src/config.rs`, `asprey-core/src/policy.rs`
+- `configs/config.yml`, `configs/example.yml`
+- [docs/usage.md](docs/usage.md), [docs/events-and-detection.md](docs/events-and-detection.md), [AGENT.md](AGENT.md) section "Policy"
+
+**Acceptance.** Tests in `config.rs`:
+
+- A boot `policy:` with one extra `sensitive_components` name yields every built-in list plus that name, without duplicates.
+- A list that is left out keeps its built-in entries.
+- `replace: true` in the section gives today's behavior: only what the file lists.
+- `remove:`, keyed by list name, drops exactly the named entries. Naming an entry that is not built in is an error.
+- `./scripts/check.sh` exits 0.
+
+**Non-goals.** Changing `--policy`, which still replaces. Merging `rules` or `files`. Per-project exceptions.
+
+**Docs.** Say that an installed file which lists every built-in entry behaves as before, and one that had dropped entries gets them back.
+
+**Done when.** No boot file without `replace` or `remove` can protect less than `Policy::builtin()` through `policy:`.
+
+### 6. Every file class can say `deny` or `log`
+
+- [x] Done. `cargo test -p asprey-core` passed 225, including the new `pins.rs` and `rules.rs` tests. `./scripts/check.sh` exited 0. `cargo test -p asprey` passed 4, with 7 root tests ignored. The daemon warning and the `install.sh` message were not run against a live service. A denied path class keeps `log` on the event line, because a suffix also matches paths that no pin covers.
+
+**Use case.** When the file says `log` or `deny` for a class, that is what happens, because today `sensitive_suffixes` and `sensitive_component_paths` cannot say `deny` and the inode pin blocks them whatever they say.
+
+**Layer.** `asprey-core`, `asprey`, docs, `configs`.
+
+**May touch.**
+
+- `asprey-core/src/config.rs`, `rules.rs`, `pins.rs`
+- `asprey/src/main.rs`, the pin plan and the enforcing switch only
+- `scripts/install.sh`, the message only
+- `configs/config.yml`, `configs/example.yml`
+- [docs/usage.md](docs/usage.md), [docs/events-and-detection.md](docs/events-and-detection.md), [AGENT.md](AGENT.md)
+
+**Acceptance.**
+
+- `actions.sensitive_suffixes: deny` and `actions.sensitive_component_paths: deny` parse.
+- Tests in `pins.rs`: a path class is pinned when it is `deny` and not pinned when it is `log`, whatever the other classes say. `/etc/asprey` and `/var/log/asprey` are always pinned.
+- Both shipped files set the two classes to `deny`, so a fresh install blocks what it blocks today.
+- An installed file that still says `log` for either class logs a warning at startup that names the class and says it is no longer blocked. `install.sh` prints the same.
+- `./scripts/check.sh` and `cargo test -p asprey` pass.
+
+**Non-goals.** `deny` for `unexpected_exec`, `metadata_endpoint`, or `unusual_connect`. New probes. Matching a full path in the kernel: a denied path class is still enforced by inode pins.
+
+**Docs.** State that a pinned path covers what exists and the direct entries of a pinned directory, not a path created later elsewhere.
+
+**Done when.** No class is blocked while the file says `log`.
+
+### 7. `asprey check-config`
+
+- [x] Done. The five `check::` tests passed. `./scripts/check.sh` exited 0 (230 tests). `asprey check-config configs/config.yml` printed no warning and exited 0. A file with only a `.ssh` rule exited 1, and an invalid or missing file exited 2.
+
+**Use case.** Before restarting the service, an operator sees what a file will block and whether that is less than the default.
+
+**Layer.** `asprey-core` for the report, `asprey` for the subcommand, docs.
+
+**May touch.**
+
+- A new `asprey-core/src/check.rs`, plus `pub use` from `lib.rs`
+- `asprey/src/main.rs`, the CLI
+- [docs/usage.md](docs/usage.md), [README.md](README.md)
+
+**Acceptance.**
+
+- `asprey check-config [FILE]` defaults to `/etc/asprey/config.yml`. It loads no eBPF object and needs no root for a readable file.
+- It lists denied names, whether the `.env` prefix is denied, the path classes planned for pins, and what is only logged.
+- It warns for each built-in name or path class that the file does not deny, and when the run would deny nothing.
+- Exit status is 0 with no warning, 1 with a warning, 2 for a file that does not parse.
+- Tests in `check.rs`: the shipped file gives no warning, a file without `.ssh` names it, an invalid file is an error.
+- The report uses the same functions as the daemon for deny names, so the two cannot disagree.
+
+**Non-goals.** Reading the BPF maps of a running daemon. Editing the file. JSON output.
+
+**Docs.** The command and its exit status in usage.
+
+**Done when.** The session report shows the output for `configs/config.yml`.
+
+### 8. Per-project exceptions for env files
+
+- [ ] Open. Answer "Decide first" with the operator before editing.
+
+**Use case.** An agent working in one named project may create and read that project's `.env` files, so the operator does not have to remove the rule for every directory.
+
+**Layer.** `asprey-common`, `asprey-ebpf`, `asprey-core`, `asprey`, docs.
+
+**Decide first.**
+
+- Which names an exception can allow. Proposed: the `.env` prefix and `.envrc` only, never a credential directory or a key file.
+- Whether it applies to every tracked agent or to one selector. Proposed: every agent.
+- How the kernel identifies the project. Proposed: the inode of each listed directory in a new map, checked against the ancestors of the entry. A path string or the agent's working directory is not enough.
+
+**May touch.** The config parser, a new map and the name walk in the probe, the loader, and the guides.
+
+**Acceptance.**
+
+- The boot file takes a list of absolute directories with the names allowed under each. A relative path, `/`, a home directory, or a name outside the allowed set is an error.
+- Root test: under a listed directory, `.env` can be created, read, and deleted. The same name outside it, a `.ssh` inside it, and a symlink or rename that leads out of it are still refused.
+- A tracked task cannot rename or link a protected file from elsewhere into a listed directory.
+- With no list, behavior is unchanged.
+
+**Non-goals.** Exceptions set from inside the project. Wildcards. Exceptions for `connect` or exec.
+
+**Docs.** Say that an exception gives every tracked agent those names in that directory.
+
+**Done when.** The root tests pass in a session that ran them, and the report shows their output.
+
 ## Parked
 
 These are not open work. A session does not start one of them from this list.
 
-- A policy language, a merge of `--policy` with the built-in lists, or loading `policies/default.json` when `--policy` is absent.
+- A policy language, a merge of `--policy` with the built-in lists, or loading `policies/default.json` when `--policy` is absent. Card 5 covers only the boot file's `policy:` section.
 - A graphical UI, a tray, a socket, a status file, or an HTTP status server.
 - DNS recovery, path canonicalization, container pid translation, a non-Linux target.
 - Cgroup-scoped probes, CO-RE offsets, probes for read, write, mmap, unlink, bind, or accept.

@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 
 use asprey_common::{InodeKey, MAX_DENY_INODES};
 
+use crate::rules::{DetectionActions, RuleAction};
 use crate::sha256_hex;
 
 /// One path the daemon may stat and insert.
@@ -26,6 +27,49 @@ pub struct PinReport {
     pub missing_required: bool,
 }
 
+/// Which of the two path classes the run pins. A pin refuses whatever a class
+/// says, so a class is pinned only when it is `deny`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathPins {
+    pub suffixes: bool,
+    pub component_paths: bool,
+}
+
+impl PathPins {
+    /// An `actions` run follows its classes. A `rules` or selector run has
+    /// none, and pins both when it denies a name.
+    pub fn for_run(actions: Option<&DetectionActions>, denies_names: bool) -> Self {
+        match actions {
+            Some(actions) => Self {
+                suffixes: actions.sensitive_suffixes == RuleAction::Deny,
+                component_paths: actions.sensitive_component_paths == RuleAction::Deny,
+            },
+            None => Self {
+                suffixes: denies_names,
+                component_paths: denies_names,
+            },
+        }
+    }
+
+    pub fn any(self) -> bool {
+        self.suffixes || self.component_paths
+    }
+}
+
+/// The path classes that are not `deny`, so nothing blocks their paths.
+pub fn unblocked_path_classes(actions: &DetectionActions) -> Vec<(&'static str, RuleAction)> {
+    [
+        ("sensitive_suffixes", actions.sensitive_suffixes),
+        (
+            "sensitive_component_paths",
+            actions.sensitive_component_paths,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, action)| *action != RuleAction::Deny)
+    .collect()
+}
+
 const PIN_CAP: usize = MAX_DENY_INODES as usize;
 
 /// Explicit paths, in the order the cap must prefer. Duplicates are not pushed
@@ -36,24 +80,26 @@ const PIN_CAP: usize = MAX_DENY_INODES as usize;
 /// `home` there is `/root`, and the operator's credentials are under these.
 /// Their paths are optional: a user without `.ssh` does not refuse the attach.
 ///
-/// An inode rule refuses the open whatever its class says, so a run that is
-/// not `enforcing` (no deny name and no `.env` prefix deny) plans only
-/// Asprey's own directories. It is one switch and not one per class: the
-/// shipped file marks suffixes and component paths `log` and relies on the pin.
+/// An inode rule refuses the open whatever its class says, so `paths` says
+/// which path classes are planned. A run that denies no name and pins neither
+/// class plans only Asprey's own directories.
 pub fn plan_pin_candidates(
     home: Option<&str>,
     operator_homes: &[String],
     deny_names: &[String],
     suffixes: &[String],
     component_paths: &[String],
-    enforcing: bool,
+    paths: PathPins,
 ) -> Vec<PinCandidate> {
     let mut out = Vec::new();
     push_unique(&mut out, "/etc/asprey".to_string(), false);
     push_unique(&mut out, "/var/log/asprey".to_string(), false);
-    if !enforcing {
-        return out;
-    }
+    let suffixes = if paths.suffixes { suffixes } else { &[] };
+    let component_paths = if paths.component_paths {
+        component_paths
+    } else {
+        &[]
+    };
     if !deny_names.is_empty() {
         push_unique(&mut out, "/etc/ld.so.preload".to_string(), false);
     }
@@ -286,9 +332,11 @@ mod tests {
 
     use asprey_common::InodeKey;
 
+    use crate::rules::{DetectionActions, RuleAction};
+
     use super::{
-        PinCandidate, new_hits, pin_list_sha256, plan_pin_candidates, select_pins, stale_keys,
-        superblock_dev,
+        PathPins, PinCandidate, new_hits, pin_list_sha256, plan_pin_candidates, select_pins,
+        stale_keys, superblock_dev, unblocked_path_classes,
     };
 
     #[test]
@@ -305,13 +353,86 @@ mod tests {
         assert_eq!(superblock_dev(info, "/mnt/a b/c"), Some((8 << 20) | 2));
     }
 
+    const BOTH: PathPins = PathPins {
+        suffixes: true,
+        component_paths: true,
+    };
+
+    fn actions(names: RuleAction, suffixes: RuleAction, paths: RuleAction) -> DetectionActions {
+        DetectionActions {
+            sensitive_components: names,
+            sensitive_component_prefixes: names,
+            sensitive_basenames: names,
+            sensitive_suffixes: suffixes,
+            sensitive_component_paths: paths,
+            unexpected_exec: RuleAction::Log,
+            metadata_endpoint: RuleAction::Log,
+            unusual_connect: RuleAction::Log,
+        }
+    }
+
+    /// Whether `/etc/shadow` and `/home/a/.config/gh` are planned.
+    fn path_classes_planned(actions: &DetectionActions) -> (bool, bool) {
+        let denies_names = actions.sensitive_components == RuleAction::Deny;
+        let candidates = plan_pin_candidates(
+            Some("/home/a"),
+            &[],
+            &[],
+            &["/etc/shadow".to_string()],
+            &[".config/gh".to_string()],
+            PathPins::for_run(Some(actions), denies_names),
+        );
+        let has = |path: &str| candidates.iter().any(|pin| pin.path == path);
+        assert!(has("/etc/asprey") && has("/var/log/asprey"));
+        (has("/etc/shadow"), has("/home/a/.config/gh"))
+    }
+
+    #[test]
+    fn a_path_class_is_pinned_when_it_is_deny_and_only_then() {
+        use RuleAction::{Deny, Kill, Log};
+        for names in [Deny, Log] {
+            assert_eq!(
+                path_classes_planned(&actions(names, Deny, Log)),
+                (true, false)
+            );
+            assert_eq!(
+                path_classes_planned(&actions(names, Log, Deny)),
+                (false, true)
+            );
+            assert_eq!(
+                path_classes_planned(&actions(names, Kill, Log)),
+                (false, false)
+            );
+        }
+    }
+
+    /// A `rules` or selector run has no classes, and keeps what it did before.
+    #[test]
+    fn a_run_without_actions_pins_the_paths_when_it_denies_a_name() {
+        assert_eq!(PathPins::for_run(None, true), BOTH);
+        assert_eq!(PathPins::for_run(None, false), PathPins::default());
+    }
+
+    #[test]
+    fn path_classes_that_are_not_deny_are_named() {
+        use RuleAction::{Deny, Kill, Log};
+        assert_eq!(
+            unblocked_path_classes(&actions(Deny, Log, Kill)),
+            [
+                ("sensitive_suffixes", Log),
+                ("sensitive_component_paths", Kill)
+            ]
+        );
+        assert!(unblocked_path_classes(&actions(Deny, Deny, Deny)).is_empty());
+    }
+
     #[test]
     fn pin_plan_requires_home_ssh_and_prefers_explicit_paths() {
         let names = vec![".ssh".to_string(), "id_ed25519".to_string()];
         let suffixes = vec!["/etc/shadow".to_string(), "/etc/sudoers.d".to_string()];
         let sequences = vec![".config/gh".to_string()];
         let candidates =
-            plan_pin_candidates(Some("/home/a"), &[], &names, &suffixes, &sequences, true);
+            plan_pin_candidates(Some("/home/a"), &[], &names, &suffixes, &sequences, BOTH);
         let ssh = candidates
             .iter()
             .find(|c| c.path == "/home/a/.ssh")
@@ -372,7 +493,7 @@ mod tests {
     #[test]
     fn pin_plan_keeps_ssh_required_when_home_is_root() {
         let names = vec![".ssh".to_string()];
-        let candidates = plan_pin_candidates(Some("/root"), &[], &names, &[], &[], true);
+        let candidates = plan_pin_candidates(Some("/root"), &[], &names, &[], &[], BOTH);
         let matches: Vec<_> = candidates
             .iter()
             .filter(|candidate| candidate.path == "/root/.ssh")
@@ -386,7 +507,7 @@ mod tests {
         let names = vec![".ssh".to_string()];
         let sequences = vec![".config/gh".to_string()];
         let homes = vec!["/home/a".to_string()];
-        let candidates = plan_pin_candidates(Some("/root"), &homes, &names, &[], &sequences, true);
+        let candidates = plan_pin_candidates(Some("/root"), &homes, &names, &[], &sequences, BOTH);
         for path in ["/home/a/.config/gh", "/home/a/.ssh"] {
             let pin = candidates.iter().find(|c| c.path == path).unwrap();
             assert!(!pin.required, "{path}");
@@ -398,8 +519,14 @@ mod tests {
         let suffixes = vec!["/etc/shadow".to_string()];
         let sequences = vec![".config/gh".to_string()];
         let homes = vec!["/home/a".to_string()];
-        let candidates =
-            plan_pin_candidates(Some("/root"), &homes, &[], &suffixes, &sequences, false);
+        let candidates = plan_pin_candidates(
+            Some("/root"),
+            &homes,
+            &[],
+            &suffixes,
+            &sequences,
+            PathPins::default(),
+        );
         let paths: Vec<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
         assert_eq!(paths, ["/etc/asprey", "/var/log/asprey"]);
     }

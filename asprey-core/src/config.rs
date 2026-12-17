@@ -32,7 +32,8 @@ const DEFAULT_STATUS_IDLE_MS: u64 = 2000;
 const DEFAULT_STATUS_HOLD_MS: u64 = 5000;
 
 /// One parsed boot file. Omitted keys take the defaults below, not the
-/// built-in policy lists. A present `policy` section replaces those lists.
+/// built-in policy lists. A present `policy` section adds to those lists, as
+/// [`PolicyDraft`] describes.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
@@ -64,7 +65,8 @@ pub struct FileConfig {
     pub status_idle_ms: Option<u64>,
     #[serde(default)]
     pub status_hold_ms: Option<u64>,
-    #[serde(default)]
+    /// The lists after the merge, not the section as written.
+    #[serde(default, deserialize_with = "deserialize_policy")]
     pub policy: Option<Policy>,
     /// One component and one action. Omitted or empty matches nothing. It
     /// does not fall back to the built-in component names.
@@ -79,6 +81,96 @@ pub struct FileConfig {
     /// exclusive with a non-empty `rules` list. `files` still applies.
     #[serde(default, deserialize_with = "deserialize_actions")]
     pub actions: Option<DetectionActions>,
+}
+
+/// YAML shape for `policy`. Its lists are added to [`Policy::builtin`], so a
+/// list that is left out keeps every built-in entry. Protecting less takes
+/// `remove` or `replace`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyDraft {
+    /// Use only what this section lists.
+    #[serde(default)]
+    replace: bool,
+    /// Built-in entries to drop, by list name.
+    #[serde(default)]
+    remove: Option<Policy>,
+    #[serde(default)]
+    sensitive_components: Vec<String>,
+    #[serde(default)]
+    sensitive_component_prefixes: Vec<String>,
+    #[serde(default)]
+    sensitive_basenames: Vec<String>,
+    #[serde(default)]
+    sensitive_suffixes: Vec<String>,
+    #[serde(default)]
+    sensitive_component_paths: Vec<String>,
+    #[serde(default)]
+    alert_exec_basenames: Vec<String>,
+    #[serde(default)]
+    metadata_addrs: Vec<String>,
+    #[serde(default)]
+    unusual_ports: Vec<u16>,
+}
+
+fn deserialize_policy<'de, D>(deserializer: D) -> Result<Option<Policy>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<PolicyDraft>::deserialize(deserializer)?
+        .map(finish_policy)
+        .transpose()
+        .map_err(de::Error::custom)
+}
+
+fn finish_policy(draft: PolicyDraft) -> Result<Policy, String> {
+    let listed = Policy {
+        sensitive_components: draft.sensitive_components,
+        sensitive_component_prefixes: draft.sensitive_component_prefixes,
+        sensitive_basenames: draft.sensitive_basenames,
+        sensitive_suffixes: draft.sensitive_suffixes,
+        sensitive_component_paths: draft.sensitive_component_paths,
+        alert_exec_basenames: draft.alert_exec_basenames,
+        metadata_addrs: draft.metadata_addrs,
+        unusual_ports: draft.unusual_ports,
+    };
+    if draft.replace {
+        if draft.remove.is_some() {
+            return Err("policy.replace and policy.remove cannot both be set".to_string());
+        }
+        return Ok(listed);
+    }
+    let mut policy = Policy::builtin();
+    let remove = draft.remove.as_ref();
+    macro_rules! merge {
+        ($($list:ident),+) => {$(
+            for entry in remove.map_or(&[][..], |remove| &remove.$list) {
+                let Some(at) = policy.$list.iter().position(|have| have == entry) else {
+                    return Err(format!(
+                        "policy.remove.{}: {entry} is not a built-in entry",
+                        stringify!($list)
+                    ));
+                };
+                policy.$list.remove(at);
+            }
+            for entry in listed.$list {
+                if !policy.$list.contains(&entry) {
+                    policy.$list.push(entry);
+                }
+            }
+        )+};
+    }
+    merge!(
+        sensitive_components,
+        sensitive_component_prefixes,
+        sensitive_basenames,
+        sensitive_suffixes,
+        sensitive_component_paths,
+        alert_exec_basenames,
+        metadata_addrs,
+        unusual_ports
+    );
+    Ok(policy)
 }
 
 /// YAML shape for `actions`. Missing keys are reported by [`finish_actions`].
@@ -122,8 +214,8 @@ fn finish_actions(draft: ActionsDraft) -> Result<DetectionActions, String> {
             draft.sensitive_component_prefixes,
         )?,
         sensitive_basenames: required_action("sensitive_basenames", draft.sensitive_basenames)?,
-        sensitive_suffixes: action_not_deny("sensitive_suffixes", draft.sensitive_suffixes)?,
-        sensitive_component_paths: action_not_deny(
+        sensitive_suffixes: required_action("sensitive_suffixes", draft.sensitive_suffixes)?,
+        sensitive_component_paths: required_action(
             "sensitive_component_paths",
             draft.sensitive_component_paths,
         )?,
@@ -141,7 +233,7 @@ fn action_not_deny(name: &str, value: Option<RuleAction>) -> Result<RuleAction, 
     let action = required_action(name, value)?;
     if action == RuleAction::Deny {
         return Err(format!(
-            "actions.{name} cannot be deny; deny applies to sensitive_components, sensitive_basenames, and sensitive_component_prefixes only"
+            "actions.{name} cannot be deny; deny applies to the sensitive_ classes only"
         ));
     }
     Ok(action)
@@ -573,8 +665,8 @@ mod tests {
         assert_eq!(actions.sensitive_components, RuleAction::Deny);
         assert_eq!(actions.sensitive_component_prefixes, RuleAction::Deny);
         assert_eq!(actions.sensitive_basenames, RuleAction::Deny);
-        assert_eq!(actions.sensitive_suffixes, RuleAction::Log);
-        assert_eq!(actions.sensitive_component_paths, RuleAction::Log);
+        assert_eq!(actions.sensitive_suffixes, RuleAction::Deny);
+        assert_eq!(actions.sensitive_component_paths, RuleAction::Deny);
         assert_eq!(actions.unexpected_exec, RuleAction::Log);
         assert_eq!(actions.metadata_endpoint, RuleAction::Log);
         assert_eq!(actions.unusual_connect, RuleAction::Log);
@@ -732,8 +824,10 @@ mod tests {
 
     #[test]
     fn shipped_policy_matches_builtin() {
-        let example = parse_config(EXAMPLE_CONFIG).unwrap();
-        let shipped = parse_config(&shipped_text()).unwrap();
+        // Read with `replace`, or the merge would hide a missing entry.
+        let listed = |text: &str| text.replace("\npolicy:\n", "\npolicy:\n  replace: true\n");
+        let example = parse_config(&listed(EXAMPLE_CONFIG)).unwrap();
+        let shipped = parse_config(&listed(&shipped_text())).unwrap();
         assert_eq!(example.policy.as_ref(), Some(&Policy::builtin()));
         assert_eq!(shipped.policy.as_ref(), Some(&Policy::builtin()));
         assert_eq!(example, shipped);
@@ -893,6 +987,7 @@ rules:
         let text = "\
 auto: true
 policy:
+  replace: true
   sensitive_components: [\".ssh\"]
 rules:
   - path: work
@@ -920,21 +1015,58 @@ rules:
         assert!(err.contains("extra"), "{err}");
     }
 
+    fn policy_of(text: &str) -> Policy {
+        parse_config(text).unwrap().policy.unwrap()
+    }
+
     #[test]
-    fn policy_section_replaces_and_does_not_merge() {
-        let text = "auto: true\npolicy:\n  sensitive_basenames: [only-this]\n";
-        let config = parse_config(text).unwrap();
-        let inline = config.policy.clone().unwrap();
+    fn policy_section_adds_to_the_builtin_lists() {
+        let text = "auto: true\npolicy:\n  sensitive_components: [vault, .ssh]\n  unusual_ports: [9001, 4444]\n";
+        let mut wanted = Policy::builtin();
+        wanted.sensitive_components.push("vault".to_string());
+        wanted.unusual_ports.push(9001);
+        // Lists that are left out keep their entries, and nothing is twice.
+        assert_eq!(policy_of(text), wanted);
+    }
+
+    #[test]
+    fn policy_replace_keeps_only_what_the_file_lists() {
+        let inline = policy_of("policy:\n  replace: true\n  sensitive_basenames: [only-this]\n");
         assert_eq!(inline.sensitive_basenames, vec!["only-this".to_string()]);
         assert!(inline.sensitive_components.is_empty());
-        assert_ne!(inline, Policy::builtin());
-        let run = resolve(Some(config), FlagSet::default()).unwrap();
-        match run.policy {
-            PolicySource::Inline(policy) => {
-                assert!(!policy.path_is_sensitive_for_test("/home/a/.ssh/config"));
-            }
-            other => panic!("expected inline policy, got {other:?}"),
-        }
+        assert!(!inline.path_is_sensitive_for_test("/home/a/.ssh/config"));
+    }
+
+    #[test]
+    fn policy_remove_drops_exactly_the_named_entries() {
+        let text =
+            "policy:\n  remove:\n    sensitive_components: [.docker]\n    unusual_ports: [1337]\n";
+        let mut wanted = Policy::builtin();
+        wanted.sensitive_components.retain(|name| name != ".docker");
+        wanted.unusual_ports.retain(|port| *port != 1337);
+        assert_eq!(policy_of(text), wanted);
+    }
+
+    #[test]
+    fn policy_remove_of_a_name_that_is_not_built_in_is_an_error() {
+        let err =
+            parse_config("policy:\n  remove:\n    sensitive_components: [.dokcer]\n").unwrap_err();
+        assert!(err.contains(".dokcer"), "{err}");
+        assert!(err.contains("sensitive_components"), "{err}");
+    }
+
+    /// With `replace` there is nothing built in to remove from.
+    #[test]
+    fn policy_replace_and_remove_cannot_both_be_set() {
+        let text = "policy:\n  replace: true\n  remove:\n    sensitive_components: [.ssh]\n";
+        let err = parse_config(text).unwrap_err();
+        assert!(err.contains("replace"), "{err}");
+    }
+
+    #[test]
+    fn policy_section_rejects_an_unknown_key() {
+        let err = parse_config("policy:\n  sensitive_component: [x]\n").unwrap_err();
+        assert!(err.contains("sensitive_component"), "{err}");
     }
 
     #[test]
@@ -1119,6 +1251,23 @@ rules:
         assert!(err.contains("non-empty"), "{err}");
     }
 
+    #[test]
+    fn a_path_class_may_be_deny() {
+        let text = actions_text()
+            .lines()
+            .map(|line| match line.trim().split(':').next() {
+                Some(key @ ("sensitive_suffixes" | "sensitive_component_paths")) => {
+                    format!("  {key}: deny")
+                }
+                _ => line.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let actions = parse_config(&text).unwrap().actions.unwrap();
+        assert_eq!(actions.sensitive_suffixes, RuleAction::Deny);
+        assert_eq!(actions.sensitive_component_paths, RuleAction::Deny);
+    }
+
     fn actions_text() -> &'static str {
         "\
 auto: true
@@ -1207,15 +1356,15 @@ actions:
   sensitive_components: deny
   sensitive_component_prefixes: log
   sensitive_basenames: deny
-  sensitive_suffixes: deny
+  sensitive_suffixes: log
   sensitive_component_paths: log
-  unexpected_exec: log
+  unexpected_exec: deny
   metadata_endpoint: log
   unusual_connect: log
 ",
         )
         .unwrap_err();
-        assert!(err.contains("sensitive_suffixes"), "{err}");
+        assert!(err.contains("unexpected_exec"), "{err}");
         assert!(err.contains("cannot be deny"), "{err}");
 
         let err = parse_config(&format!(
