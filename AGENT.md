@@ -113,7 +113,7 @@ All types in `asprey-common` are `repr(C)`, have no pointers, and have no paddin
 | --- | --- |
 | `Event` | 256 bytes, align 8. `comm` at offset 40, `target` at offset 56 |
 | `TrackedProc` | 24 bytes, align 8: `root_tgid`, `ppid`, `starttime`, `degraded` at offset 16, `_pad` |
-| `Counters` | 40 bytes: `emitted`, `dropped`, `map_full`, `walk_cap`, `path_fault` |
+| `Counters` | 48 bytes: `emitted`, `dropped`, `map_full`, `walk_cap`, `path_fault`, `read_denied` |
 | `COMM_LEN` | 16, including the trailing NUL |
 | `TARGET_LEN` | 200, so one event fits in the 512-byte eBPF stack |
 | `KIND_*` | `fork` 1, `exec` 2, `exit` 3, `open` 4, `connect` 5. Anything else is the name `other` |
@@ -325,7 +325,7 @@ Do not claim the daemon attaches, that smoke passed, or that a kill landed unles
 
 Leave these in place unless the task names them.
 
-- `kill` does not stop the syscall that was entered. `deny` stops that call and does not undo a read of a file that is already open. The JSON line records a kill as `enforced` `kill` or `skipped`. It does not record a denial (`enforced` is `""`) or the skip reason.
+- `kill` does not stop the syscall that was entered. `deny` stops that call. `lsm_perm` (`file_permission`) refuses a `read` on a descriptor of a protected file, and does not undo bytes already read, nor cover write or `mmap`. The JSON line records a kill as `enforced` `kill` or `skipped`. It does not record a denial (`enforced` is `""`) or the skip reason.
 - A missing `TRACKED` key and a map read error do not signal. A stored starttime of 0 signals only a process that started no later than the event. The signal goes through a `pidfd` opened before the check.
 - Pids are the daemon's pid namespace. Container pids are not translated.
 - A child re-parented before attach is attributed only if some still-living ancestor matches the selector.

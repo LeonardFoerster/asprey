@@ -133,6 +133,7 @@ fn bump(which: Stat) {
             Stat::MapFull => counters.map_full = counters.map_full.wrapping_add(1),
             Stat::WalkCap => counters.walk_cap = counters.walk_cap.wrapping_add(1),
             Stat::PathFault => counters.path_fault = counters.path_fault.wrapping_add(1),
+            Stat::ReadDenied => counters.read_denied = counters.read_denied.wrapping_add(1),
         }
     }
 }
@@ -143,6 +144,7 @@ enum Stat {
     MapFull,
     WalkCap,
     PathFault,
+    ReadDenied,
 }
 
 #[inline(always)]
@@ -709,6 +711,38 @@ pub fn lsm_open(ctx: LsmContext) -> i32 {
         }
     }
     finish_walk(file_denied(file, true))
+}
+
+/// `MAY_READ` in the `mask` of `file_permission`.
+const MAY_READ: i32 = 4;
+
+/// A descriptor that `file_open` never saw: opened before attach, inherited
+/// across `exec`, or passed with `SCM_RIGHTS`. Only a read is judged, and the
+/// refusal is counted without a path.
+#[lsm(hook = "file_permission")]
+pub fn lsm_perm(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(2);
+    if let Some(code) = prior_or_untracked(prior) {
+        return code;
+    }
+    let mask: i32 = ctx.arg(1);
+    if mask & MAY_READ == 0 {
+        return 0;
+    }
+    let file: *const u8 = ctx.arg(0);
+    let mut code = 0;
+    if let Some(inode) = read_ptr(file, FILE_F_INODE_OFF) {
+        if inode_is_block_dev(inode) || inode_denied(inode) {
+            code = enoent();
+        }
+    }
+    if code == 0 {
+        code = finish_walk(file_denied(file, true));
+    }
+    if code != 0 {
+        bump(Stat::ReadDenied);
+    }
+    code
 }
 
 #[lsm(hook = "inode_getattr")]

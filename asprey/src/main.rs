@@ -485,6 +485,7 @@ fn main() -> anyhow::Result<()> {
     let mut last_map_full = 0u64;
     let mut next_full_report = Instant::now();
     let mut last_walk_cap = 0u64;
+    let mut last_read_denied = 0u64;
     let mut last_lost = (0u64, 0u64);
     let mut next_lost_report = Instant::now();
     let mut tracker = (status.is_some() || !session.is_frame()).then(|| {
@@ -775,6 +776,11 @@ fn main() -> anyhow::Result<()> {
                 if counter_advanced(last_walk_cap, counters.walk_cap) {
                     log::error!("walk_cap count={}", counters.walk_cap);
                     last_walk_cap = counters.walk_cap;
+                }
+                // A count only. The read was on a descriptor, so no path.
+                if counter_advanced(last_read_denied, counters.read_denied) {
+                    log::warn!("read_denied count={}", counters.read_denied);
+                    last_read_denied = counters.read_denied;
                 }
                 // At most once a second. Counts only: a path that failed to
                 // copy is still a secret.
@@ -1322,7 +1328,7 @@ struct Metrics {
 fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
     match sum_counters(&probe.stats) {
         Ok(counters) => log::info!(
-            "events_received={} events_logged={} events_suppressed={} events_malformed={} alerts_high={} alerts_medium={} events_enforced={} tracked_tasks={} tree_nodes={} tree_alive={} emitted={} dropped={} map_full={} walk_cap={} path_fault={}",
+            "events_received={} events_logged={} events_suppressed={} events_malformed={} alerts_high={} alerts_medium={} events_enforced={} tracked_tasks={} tree_nodes={} tree_alive={} emitted={} dropped={} map_full={} walk_cap={} path_fault={} read_denied={}",
             metrics.received,
             metrics.logged,
             metrics.suppressed,
@@ -1341,7 +1347,8 @@ fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
             counters.dropped,
             counters.map_full,
             counters.walk_cap,
-            counters.path_fault
+            counters.path_fault,
+            counters.read_denied
         ),
         Err(err) => log::warn!("stats read failed: {err}"),
     }

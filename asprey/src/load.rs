@@ -76,6 +76,7 @@ const OPTIONAL_PROBES: &[(&str, &str, &str)] = &[
 
 const LSM_PROBES: &[(&str, &str)] = &[
     ("lsm_open", "file_open"),
+    ("lsm_perm", "file_permission"),
     ("lsm_getattr", "inode_getattr"),
     ("lsm_exec", "bprm_check_security"),
     ("lsm_conn", "socket_connect"),
@@ -803,6 +804,7 @@ pub fn sum_counters(stats: &PerCpuArray<MapData, Counters>) -> anyhow::Result<Co
         map_full: 0,
         walk_cap: 0,
         path_fault: 0,
+        read_denied: 0,
     };
     for cpu in values.iter() {
         total.emitted = total.emitted.wrapping_add(cpu.emitted);
@@ -810,6 +812,7 @@ pub fn sum_counters(stats: &PerCpuArray<MapData, Counters>) -> anyhow::Result<Co
         total.map_full = total.map_full.wrapping_add(cpu.map_full);
         total.walk_cap = total.walk_cap.wrapping_add(cpu.walk_cap);
         total.path_fault = total.path_fault.wrapping_add(cpu.path_fault);
+        total.read_denied = total.read_denied.wrapping_add(cpu.read_denied);
     }
     Ok(total)
 }
@@ -1282,6 +1285,144 @@ mod rename_tests {
         std::fs::remove_file(&renamed).unwrap();
         let after = fill(&mut probe, &[]);
         assert_eq!((after.retained, after.removed), (0, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A directory with a `.env` and an ordinary file, `.env` denied by prefix.
+    fn env_dir(tag: &str) -> (std::path::PathBuf, Probe) {
+        let dir = std::env::temp_dir().join(format!("asprey-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), b"secret").unwrap();
+        std::fs::write(dir.join("plain"), b"plain").unwrap();
+        let mut probe = load(true).unwrap();
+        set_env_prefix_deny(&mut probe, true).unwrap();
+        (dir, probe)
+    }
+
+    /// Needs root and BPF LSM. The descriptor was opened before the task was
+    /// tracked, so `file_open` never judged it.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn an_inherited_descriptor_is_refused_when_read() {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        let (dir, mut probe) = env_dir("fd-inherit");
+        let before = sum_counters(&probe.stats).unwrap().read_denied;
+        let secret = std::fs::File::open(dir.join(".env")).unwrap();
+        let plain = std::fs::File::open(dir.join("plain")).unwrap();
+
+        let read = |mut file: &std::fs::File| {
+            let mut text = String::new();
+            file.read_to_string(&mut text).map(|_| text)
+        };
+        // Untracked: the same descriptor reads.
+        assert_eq!(read(&secret).unwrap(), "secret");
+        std::io::Seek::rewind(&mut &secret).unwrap();
+
+        let (tracked_secret, tracked_plain) =
+            as_tracked(&mut probe, || (read(&secret), read(&plain)));
+        assert!(tracked_secret.is_err(), "{tracked_secret:?}");
+        assert_eq!(tracked_plain.unwrap(), "plain");
+
+        // Across exec: a tracked child inherits the descriptor as fd 3.
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&secret);
+        let status = as_tracked(&mut probe, || {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", "cat <&3 >/dev/null"]);
+            // SAFETY: dup2 is async-signal-safe.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::dup2(raw, 3) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            command.status().unwrap()
+        });
+        assert!(!status.success(), "the child read the secret");
+        assert!(sum_counters(&probe.stats).unwrap().read_denied > before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Needs root and BPF LSM. An untracked process opens the file and hands
+    /// the descriptor over a unix socket.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn a_descriptor_passed_over_a_socket_is_refused() {
+        use std::io::Read;
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let (dir, mut probe) = env_dir("fd-pass");
+        let secret = std::fs::File::open(dir.join(".env")).unwrap();
+        let (left, right) = std::os::unix::net::UnixStream::pair().unwrap();
+
+        // SAFETY: a one-byte payload and one descriptor in the control data.
+        unsafe {
+            let mut byte = 0u8;
+            let mut iov = libc::iovec {
+                iov_base: (&mut byte as *mut u8).cast(),
+                iov_len: 1,
+            };
+            let mut control = [0u8; 64];
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = control.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(4) as _;
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(4) as _;
+            *(libc::CMSG_DATA(cmsg) as *mut i32) = secret.as_raw_fd();
+            assert_eq!(libc::sendmsg(left.as_raw_fd(), &msg, 0), 1);
+        }
+
+        let refused = as_tracked(&mut probe, || {
+            // SAFETY: as above, receiving into a zeroed header.
+            let received = unsafe {
+                let mut byte = 0u8;
+                let mut iov = libc::iovec {
+                    iov_base: (&mut byte as *mut u8).cast(),
+                    iov_len: 1,
+                };
+                let mut control = [0u8; 64];
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = control.as_mut_ptr().cast();
+                msg.msg_controllen = control.len() as _;
+                assert_eq!(libc::recvmsg(right.as_raw_fd(), &mut msg, 0), 1);
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                assert!(!cmsg.is_null());
+                std::fs::File::from_raw_fd(*(libc::CMSG_DATA(cmsg) as *const i32))
+            };
+            let mut text = String::new();
+            (&received).read_to_string(&mut text).is_err()
+        });
+        assert!(refused);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Needs root and BPF LSM. The cost of the hook on a tracked `read` loop,
+    /// printed and not asserted. Run with `--nocapture`.
+    #[test]
+    #[ignore = "needs root and BPF LSM, prints a timing"]
+    fn bench_tracked_read_loop() {
+        use std::os::unix::fs::FileExt;
+        const N: u32 = 200_000;
+        let (dir, mut probe) = env_dir("fd-bench");
+        let file = std::fs::File::open(dir.join("plain")).unwrap();
+        let spin = || {
+            let mut byte = [0u8; 1];
+            let start = std::time::Instant::now();
+            for _ in 0..N {
+                file.read_at(&mut byte, 0).unwrap();
+            }
+            start.elapsed().as_nanos() / u128::from(N)
+        };
+        let untracked = spin();
+        let tracked = as_tracked(&mut probe, spin);
+        println!("read ns/call: untracked={untracked} tracked={tracked}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

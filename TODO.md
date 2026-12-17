@@ -292,7 +292,7 @@ Cards 9 to 18 come from a review of the documented limits. Each names a gap a us
 
 ### 10. Already-open descriptors and inherited descriptors
 
-- [ ] Open.
+- [x] Done. `lsm_perm` (`file_permission`) loaded and the root tests passed: inherited descriptor (also across `exec`), `SCM_RIGHTS` descriptor, and the counter. `./scripts/check.sh` exited 0. Bench, one-byte `pread` loop: untracked 953 ns, tracked 2729 ns, so about 1.8 µs added per tracked read, from the name walk. The btrfs root test needs `scripts/btrfs-subvol-test.sh` and fails under a bare `--ignored`; that is not this card.
 
 **Use case.** A tracked agent can read a secret through a descriptor that was opened before Asprey attached, inherited across `exec`, or passed over a unix socket by an untracked process. No open event is recorded, so nothing denies it.
 
@@ -556,7 +556,7 @@ These are not open work. A session does not start one of them from this list.
 - A policy language, a merge of `--policy` with the built-in lists, or loading `policies/default.json` when `--policy` is absent. Card 5 covers only the boot file's `policy:` section.
 - A graphical UI, a tray, a socket, a status file, or an HTTP status server.
 - DNS recovery, path canonicalization, container pid translation, a non-Linux target.
-- Cgroup-scoped probes, CO-RE offsets, probes for read, write, mmap, unlink, bind, or accept.
+- Cgroup-scoped probes, CO-RE offsets, probes for write, mmap, unlink, bind, or accept. The `file_permission` read hook is card 10 only.
 - Enforcement of `metadata_endpoint`, `unexpected_exec` alone, or `unusual_connect`.
 - A kernel deny or a signal from a probe.
 - Renaming the `asprey` crates or binary.

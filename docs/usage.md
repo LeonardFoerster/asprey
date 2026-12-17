@@ -420,7 +420,7 @@ A process the agent has just forked has starttime 0 until the next scan. It is s
 ### Known limitations
 
 - The signal is sent when the ring record is read. The open, exec, or connect has usually already finished. The process is stopped. The syscall is not undone.
-- Enforcement sees the same syscall string as detection. A symlink, `..`, a directory file descriptor, a truncated path, or an abstract unix socket that does not match the lists is not killed. A read of a file that is already open is not an event.
+- Enforcement sees the same syscall string as detection. A symlink, `..`, a directory file descriptor, a truncated path, or an abstract unix socket that does not match the lists is not killed. A read of a file that is already open is not an event, though `deny` refuses it when the file is protected.
 - A process that exited before its event was read is not signalled, and what it did is not undone.
 - The JSON line records `enforced` as `kill` or `skipped`. It does not record the skip reason. The stderr `enforced` line does.
 - `scripts/smoke.sh` does not pass `--enforce`. It checks observation only.
@@ -676,7 +676,7 @@ attached; watching for agent activity
 Every `--stats-ms` interval, and once on a clean exit, stderr gets one info line:
 
 ```
-events_received=… events_logged=… events_suppressed=… events_malformed=… alerts_high=… alerts_medium=… events_enforced=… tracked_tasks=… tree_nodes=… tree_alive=… emitted=… dropped=… map_full=… walk_cap=… path_fault=…
+events_received=… events_logged=… events_suppressed=… events_malformed=… alerts_high=… alerts_medium=… events_enforced=… tracked_tasks=… tree_nodes=… tree_alive=… emitted=… dropped=… map_full=… walk_cap=… path_fault=… read_denied=…
 ```
 
 | Field | Meaning |
@@ -693,6 +693,7 @@ events_received=… events_logged=… events_suppressed=… events_malformed=…
 | `emitted` | Successful ring writes, summed across CPUs |
 | `dropped` | Failed ring writes, summed across CPUs |
 | `map_full` | Refused or failed `TRACKED` inserts on fork, summed across CPUs. An increase logs `map_full count=N` at error, at most once a second. That line has no path, comm, or pid |
+| `read_denied` | Reads on an already-open descriptor refused by `lsm_perm`, summed across CPUs. An increase logs `read_denied count=N` at warn. That line has no path, comm, or pid |
 | `walk_cap` | Tracked opens denied because the dentry walk reached 40 steps, summed across CPUs. An increase logs `walk_cap count=N` at error and the process stays up. That line has no path, comm, or pid |
 | `path_fault` | Tracked syscalls whose path or address could not be copied, so no event was written. The LSM may still have denied the call |
 

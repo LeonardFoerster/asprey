@@ -172,6 +172,8 @@ pub struct Counters {
     /// A tracked syscall whose path or address could not be copied. No
     /// event was written for it. The LSM decision does not use that copy.
     pub path_fault: u64,
+    /// A `read` on an already-open descriptor that `file_permission` refused.
+    pub read_denied: u64,
 }
 
 /// Directory name stealth hides, and the only parents it is hidden under.
@@ -254,7 +256,7 @@ const _: () = assert!(core::mem::offset_of!(Event, target) == 56);
 const _: () = assert!(core::mem::size_of::<TrackedProc>() == 24);
 const _: () = assert!(core::mem::align_of::<TrackedProc>() == 8);
 const _: () = assert!(core::mem::offset_of!(TrackedProc, degraded) == 16);
-const _: () = assert!(core::mem::size_of::<Counters>() == 40);
+const _: () = assert!(core::mem::size_of::<Counters>() == 48);
 const _: () = assert!(core::mem::size_of::<StealthConfig>() == 24);
 const _: () = assert!(core::mem::size_of::<[u8; DENY_KEY_LEN]>() == 32);
 const _: () = assert!(core::mem::size_of::<InodeKey>() == 24);
