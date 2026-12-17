@@ -34,7 +34,7 @@ That line is the window before the first seed. An agent that starts in that wind
 
 `node`, `python`, and `agent` comms do not match. That is the catalog boundary. A Node or Python agent is out of scope until a card names it. Coverage is the executable basename list in the README, not every child of a shell.
 
-A non-zero `map_full` exits the process. `Restart=on-failure` in `packaging/asprey.service` starts a new process with an empty map. The degraded bit denies the already-tracked root until that exit. The child that failed to insert is untracked during that window.
+A full task map does not stop the daemon. With the deny hooks attached, `fork` and thread creation by a tracked task fail with `EAGAIN` while there is no room, and `map_full` counts them. Without the hooks, and in the rare race between two CPUs for the last slot, the child is not tracked; its tracked parent and root are marked degraded, and the hooks deny them until the root exits or the daemon restarts.
 
 ## Boot
 
@@ -196,7 +196,7 @@ sudo ./scripts/install.sh
 
 ### Restarts are a gap
 
-Asprey is session-scoped. The programs are held by the daemon and are not pinned, so while no daemon is running nothing is denied. That is the case after `systemctl stop`, during `systemctl restart`, between a crash or a `map_full` exit and the `Restart=on-failure` start, and before the unit starts at boot. Agent processes that were running through a gap are picked up by the next `/proc` scan, and a descriptor they opened in the gap stays open.
+Asprey is session-scoped. The programs are held by the daemon and are not pinned, so while no daemon is running nothing is denied. That is the case after `systemctl stop`, during `systemctl restart`, between a crash and the `Restart=on-failure` start, and before the unit starts at boot. Agent processes that were running through a gap are picked up by the next `/proc` scan, and a descriptor they opened in the gap stays open.
 
 For an upgrade, `scripts/install.sh` covers the gap. When the service is running, or an earlier bridge is, it first starts the new build as a transient unit `asprey-bridge-<pid>`, waits for its `attached` line, then restarts the service and stops every bridge. An existing `/etc/asprey/config.yml` is kept unless `--replace-config` is given. A build that does not attach leaves the old service and the old boot file in place. A plain `systemctl restart` does none of this. Run the script from a shell Asprey does not track.
 
@@ -654,13 +654,13 @@ events_received=… events_logged=… events_suppressed=… events_malformed=…
 | `tree_alive` | Userspace nodes still marked alive. Not a count of map keys |
 | `emitted` | Successful ring writes, summed across CPUs |
 | `dropped` | Failed ring writes, summed across CPUs |
-| `map_full` | Failed `TRACKED` inserts on fork, summed across CPUs. An increase logs `map_full count=N` at error and the process exits non-zero. That line has no path, comm, or pid |
+| `map_full` | Refused or failed `TRACKED` inserts on fork, summed across CPUs. An increase logs `map_full count=N` at error, at most once a second. That line has no path, comm, or pid |
 | `walk_cap` | Tracked opens denied because the dentry walk reached 40 steps, summed across CPUs. An increase logs `walk_cap count=N` at error and the process stays up. That line has no path, comm, or pid |
 | `path_fault` | Tracked syscalls whose path or address could not be copied, so no event was written. The LSM may still have denied the call |
 
-When `dropped` or `path_fault` increases, stderr logs `degraded dropped=N path_fault=N` at warn, at most once a second, and `--status` shows `ALERT` with that text for the hold. A `map_full` increase shows `map_full=N` there before the process exits. These lines carry counts only.
+When `dropped` or `path_fault` increases, stderr logs `degraded dropped=N path_fault=N` at warn, at most once a second, and `--status` shows `ALERT` with that text for the hold. A `map_full` increase shows `map_full=N` there. These lines carry counts only.
 
-A failed stats read is `stats read failed: …` at warn, and the loop continues. `--stats-ms 0` skips the periodic line only. After each ring drain, and before the next `/proc` scan, the daemon reads the summed counters again. That read is not the periodic line. An increase in `map_full` logs `map_full count=N` at error and the process exits non-zero. An increase in `walk_cap` logs `walk_cap count=N` at error and the process stays up. Neither of those lines has a path, a comm, or a pid. A failed read on that check logs `stats read failed: …` at warn, keeps the previous counts, and does not exit.
+A failed stats read is `stats read failed: …` at warn, and the loop continues. `--stats-ms 0` skips the periodic line only. After each ring drain, and before the next `/proc` scan, the daemon reads the summed counters again. That read is not the periodic line. An increase in `map_full` logs `map_full count=N`, and one in `walk_cap` logs `walk_cap count=N`, both at error. The process stays up. Neither of those lines has a path, a comm, or a pid. A failed read on that check logs `stats read failed: …` at warn, keeps the previous counts, and does not exit.
 
 ## Status line
 
@@ -751,6 +751,6 @@ Stop with SIGINT (Ctrl-C). The handler only sets a flag. `ctrlc` installs it wit
 
 SIGTERM and SIGHUP are not caught. Their default action kills the process without the counter line, without `detaching`, and without a newline after the status row. `SIGKILL` does the same. The kernel still closes the file descriptors, which drops the probes.
 
-A closed stdout, or a pipe reader that exited, logs `event log closed; stopping`, ends the status row with a newline when it is showing, prints the counters, logs `detaching`, and exits 0. Rust ignores `SIGPIPE`. Any other write error ends the status row the same way, returns that error, and skips the summary. A higher summed `map_full` logs `map_full count=…` at error and returns `map_full`. That return skips the summary and `detaching`, and the links drop when the process returns. The unit's `Restart=on-failure` starts a new process with an empty map. An increase in `walk_cap` logs `walk_cap count=…` at error and does not return.
+A closed stdout, or a pipe reader that exited, logs `event log closed; stopping`, ends the status row with a newline when it is showing, prints the counters, logs `detaching`, and exits 0. Rust ignores `SIGPIPE`. Any other write error ends the status row the same way, returns that error, and skips the summary. An increase in `map_full` or `walk_cap` logs its count at error and does not return.
 
 CLI, policy, and tracefs failures happen before load. An object-load failure names `CAP_BPF`, `CAP_PERFMON`, `CAP_SYS_ADMIN`, and `/sys/kernel/btf/vmlinux`, and says nothing was attached. A probe load or attach failure names the probe. A tracefs mismatch says `Refusing to attach` and includes the offset the probe expected. When the ring fd is invalid, `poll` returns immediately and the loop spins until the stop flag is set.

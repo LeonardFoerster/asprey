@@ -19,6 +19,11 @@ pub const TARGET_LEN: usize = 200;
 /// Cap on tracked thread ids. One entry per task in the agent tree.
 pub const MAX_TRACKED: u32 = 16_384;
 
+/// `PROC_STATE` also holds one of these keys for a tracked task that is
+/// inside `fork`: its thread id with this bit set. It reserves the slot the
+/// child will need. Thread ids stop far below this bit.
+pub const PENDING_FORK_BIT: u32 = 1 << 31;
+
 /// `path_denied` returns deny when the dentry walk hits `WALK_MAX`.
 /// The probe copies this direction. Do not flip it to allow.
 pub const WALK_EXHAUSTED_DENIES: bool = true;

@@ -151,7 +151,7 @@ These are properties of the current matchers, not a backlog of features that alr
 
 **Attribution gaps.** Pids are the daemon's namespace. A child whose ancestor chain was already re-parented to init before attach is included only if some living ancestor still matches the selector. The original parent cannot be recovered. Parent walks stop at 32 steps.
 
-**The map and the ring lose events.** More than 16,384 tracked thread ids increments `map_full`. The fork line is still emitted, and later syscalls from that child miss unless another key (its leader) hits. A summed `map_full` that increased exits the process instead of leaving that child allowed. A full ring increments `dropped` and the event is gone. A failed path read produces no event and is counted as `path_fault`, not `dropped`.
+**The map and the ring lose events.** More than 16,384 tracked thread ids increments `map_full`. The fork line is still emitted, and later syscalls from that child miss unless another key (its leader) hits. With the LSM hooks attached, the `fork` fails with `EAGAIN` instead, so no untracked child is created. A full ring increments `dropped` and the event is gone. A failed path read produces no event and is counted as `path_fault`, not `dropped`.
 
 **The boundary is the open, the exec, and the connect.** A descriptor that was already open, inherited across `exec`, or passed in by an untracked process is not checked again, and bytes already in the process are out of reach. The kernel denies no IPv4 or IPv6 connect. `metadata_endpoint` and `unusual_connect` are detection, not enforcement. `bind` and `accept` are out of scope.
 

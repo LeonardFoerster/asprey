@@ -15,8 +15,8 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use asprey_common::{
-    BTRFS_SUPER_MAGIC, Counters, DENY_KEY_LEN, InodeKey, MAX_DENY_INODES, StealthConfig,
-    TrackedProc,
+    BTRFS_SUPER_MAGIC, Counters, DENY_KEY_LEN, InodeKey, MAX_DENY_INODES, MAX_TRACKED,
+    StealthConfig, TrackedProc,
 };
 use asprey_core::{
     BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, new_hits, pin_list_sha256, retained_keys,
@@ -76,6 +76,7 @@ const LSM_PROBES: &[(&str, &str)] = &[
     ("lsm_ptrace", "ptrace_access_check"),
     ("lsm_rename", "inode_rename"),
     ("lsm_link", "inode_link"),
+    ("lsm_task_alloc", "task_alloc"),
 ];
 
 const STEALTH_LSM_PROBES: &[(&str, &str)] = &[
@@ -85,12 +86,16 @@ const STEALTH_LSM_PROBES: &[(&str, &str)] = &[
 ];
 
 pub fn load(attach_lsm: bool) -> anyhow::Result<Probe> {
-    load_with(attach_lsm, read_btrfs_offsets())
+    load_with(attach_lsm, read_btrfs_offsets(), MAX_TRACKED)
 }
 
 /// [`load`] with the btrfs offsets chosen by the caller. `None` keys every
-/// inode with subvolume 0.
-fn load_with(attach_lsm: bool, offsets: Option<BtrfsOffsets>) -> anyhow::Result<Probe> {
+/// inode with subvolume 0. `max_tracked` is [`MAX_TRACKED`] outside tests.
+fn load_with(
+    attach_lsm: bool,
+    offsets: Option<BtrfsOffsets>,
+    max_tracked: u32,
+) -> anyhow::Result<Probe> {
     let stealth_lsm = if attach_lsm {
         require_bpf_lsm()?;
         let btf = std::fs::read("/sys/kernel/btf/vmlinux").map_err(|err| {
@@ -107,6 +112,7 @@ fn load_with(attach_lsm: bool, offsets: Option<BtrfsOffsets>) -> anyhow::Result<
     bump_memlock();
     bump_nofile();
     let mut loader = EbpfLoader::new();
+    loader.map_max_entries("PROC_STATE", max_tracked);
     if let Some(offsets) = &offsets {
         loader
             .override_global("SB_S_MAGIC_OFF", &offsets.s_magic, true)
@@ -748,7 +754,7 @@ mod btrfs_tests {
             assert_ne!(a.subvol, b.subvol);
 
             // Without subvolume IDs the other file is refused too: the bug.
-            let mut probe = load_with(true, None).unwrap();
+            let mut probe = load_with(true, None, MAX_TRACKED).unwrap();
             pin(&mut probe, pinned);
             assert_eq!(refused(&mut probe, &[pinned, other]), [true, true]);
             drop(probe);
@@ -808,6 +814,26 @@ mod rename_tests {
             let _ = probe.tracked.remove(&tid);
             out
         })
+    }
+
+    /// Needs root and BPF LSM. A map of two: the agent and one child.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn a_full_map_fails_the_fork_and_not_the_hooks() {
+        let mut probe = load_with(true, None, 2).unwrap();
+        let (first, second) = as_tracked(&mut probe, || {
+            let (stop, wait) = std::sync::mpsc::channel::<()>();
+            let child = std::thread::Builder::new().spawn(move || wait.recv());
+            let second = std::thread::Builder::new().spawn(|| ()).map(|_| ());
+            let first = child.map(|child| {
+                let _ = stop.send(());
+                let _ = child.join();
+            });
+            (first, second)
+        });
+        assert!(first.is_ok(), "{first:?}");
+        assert_eq!(second.unwrap_err().raw_os_error(), Some(libc::EAGAIN));
+        assert!(sum_counters(&probe.stats).unwrap().map_full > 0);
     }
 
     /// Needs root and BPF LSM.

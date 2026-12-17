@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use asprey_common::{TrackedProc, kind_name};
+use asprey_common::{PENDING_FORK_BIT, TrackedProc, kind_name};
 use asprey_core::{
     AGENTS_CONFIG_PATH, AgentBoard, AgentFile, BOOT_CONFIG_PATH, BoardEvent, EmitMode,
     EnforceAction, EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource,
@@ -431,6 +431,7 @@ fn main() -> anyhow::Result<()> {
     let mut next_board_age = Instant::now() + Duration::from_secs(1);
     let mut metrics = Metrics::default();
     let mut last_map_full = 0u64;
+    let mut next_full_report = Instant::now();
     let mut last_walk_cap = 0u64;
     let mut last_lost = (0u64, 0u64);
     let mut next_lost_report = Instant::now();
@@ -676,11 +677,13 @@ fn main() -> anyhow::Result<()> {
         }
 
         // Before the discover scan. A stats miss keeps the last counts.
-        // `map_full` returns without `detaching`, matching a JSON write error.
-        // The links drop when this process returns.
+        // A full task map does not stop the daemon: stopping would detach
+        // every hook. The hooks fail the agent's `fork` instead.
         match sum_counters(&probe.stats) {
             Ok(counters) => {
-                if counter_advanced(last_map_full, counters.map_full) {
+                if counter_advanced(last_map_full, counters.map_full)
+                    && Instant::now() >= next_full_report
+                {
                     log::error!("map_full count={}", counters.map_full);
                     if let Some(tracker) = tracker.as_mut() {
                         tracker.degrade(Instant::now(), format!("map_full={}", counters.map_full));
@@ -693,13 +696,13 @@ fn main() -> anyhow::Result<()> {
                         &session,
                         true,
                     );
-                    anyhow::bail!("map_full");
+                    last_map_full = counters.map_full;
+                    next_full_report = Instant::now() + Duration::from_secs(1);
                 }
                 if counter_advanced(last_walk_cap, counters.walk_cap) {
                     log::error!("walk_cap count={}", counters.walk_cap);
                     last_walk_cap = counters.walk_cap;
                 }
-                last_map_full = counters.map_full;
                 // At most once a second. Counts only: a path that failed to
                 // copy is still a secret.
                 if (counter_advanced(last_lost.0, counters.dropped)
@@ -1073,7 +1076,11 @@ fn sync_targets(
 fn reconcile(probe: &mut Probe, tree: &mut ProcTree, proc_root: &Path) -> anyhow::Result<()> {
     let mut keys = Vec::new();
     for key in probe.tracked.keys() {
-        keys.push(key?);
+        let key = key?;
+        // A reservation is not a task. The probes remove it.
+        if key & PENDING_FORK_BIT == 0 {
+            keys.push(key);
+        }
     }
     for pid in keys {
         let Ok(existing) = probe.tracked.get(&pid, 0) else {
@@ -1131,8 +1138,17 @@ fn sync_seed(
         Err(err) => return Err(err.into()),
     };
     let plan = plan_sync_seed(existing, seed);
-    if let SeedEdit::Write(edit) = plan.edit {
-        tracked.insert(seed.pid, TrackedProc::from(edit), 0)?;
+    if let SeedEdit::Write(edit) = plan.edit
+        && let Err(err) = tracked.insert(seed.pid, TrackedProc::from(edit), 0)
+    {
+        // Full, as far as an insert can tell. Deny its root, which has a
+        // key, rather than stop and detach every hook.
+        log::error!("tree track failed pid={}: {err}", seed.pid);
+        if let Ok(mut root) = tracked.get(&seed.root_pid, 0) {
+            root.degraded = 1;
+            tracked.insert(seed.root_pid, root, 0)?;
+        }
+        return Ok(false);
     }
     if plan.discard {
         log_updates(&tree.discard(seed.pid));
@@ -1212,7 +1228,11 @@ fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
             metrics.alerts_high,
             metrics.alerts_medium,
             metrics.enforced,
-            probe.tracked.keys().filter(|key| key.is_ok()).count(),
+            probe
+                .tracked
+                .keys()
+                .filter(|key| key.as_ref().is_ok_and(|key| key & PENDING_FORK_BIT == 0))
+                .count(),
             tree.len(),
             tree.alive_len(),
             counters.emitted,

@@ -25,9 +25,9 @@ use asprey_common::{
     INODE_I_INO_OFF, INODE_I_MODE_OFF, INODE_I_SB_OFF, InodeKey, KIND_CONNECT, KIND_EXEC,
     KIND_EXIT, KIND_FORK, KIND_OPEN, MAX_DENY_COMPONENTS, MAX_DENY_INODES, MAX_TRACKED,
     MOUNT_MNT_OFF, MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF, PATH_DENTRY_OFF, PATH_MNT_OFF,
-    QSTR_NAME_OFF, RING_BUF_BYTES, SB_S_DEV_OFF, STEALTH_DIR_PARENTS, STEALTH_PRELOAD_PARENT,
-    SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF, TASK_TGID_OFF, TrackedProc, VFSMOUNT_ROOT_OFF,
-    membership_denies,
+    PENDING_FORK_BIT, QSTR_NAME_OFF, RING_BUF_BYTES, SB_S_DEV_OFF, STEALTH_DIR_PARENTS,
+    STEALTH_PRELOAD_PARENT, SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF, TASK_TGID_OFF,
+    TrackedProc, VFSMOUNT_ROOT_OFF, membership_denies,
 };
 use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{
@@ -231,6 +231,8 @@ pub fn tp_fork(ctx: TracePointContext) -> u32 {
     let pid_tgid = bpf_get_current_pid_tgid();
     let parent_tid = pid_tgid as u32;
     let parent_tgid = (pid_tgid >> 32) as u32;
+    // Free the slot `lsm_task_alloc` reserved, just before the child takes it.
+    let _ = PROC_STATE.remove(&(parent_tid | PENDING_FORK_BIT));
     let child = TrackedProc {
         // A new process's userspace parent is the forking thread's tgid,
         // not that thread's tid. A new thread stores the same tgid.
@@ -276,6 +278,10 @@ fn mark_degraded(key: u32) {
 pub fn tp_exit(ctx: TracePointContext) -> u32 {
     let _ = ctx;
     let tid = bpf_get_current_pid_tgid() as u32;
+    // A `fork` that failed after `lsm_task_alloc` leaves its reservation.
+    if tracked_for_current().is_some() {
+        let _ = PROC_STATE.remove(&(tid | PENDING_FORK_BIT));
+    }
     let Some(info) = (unsafe { PROC_STATE.get(&tid) }.copied()) else {
         return 0;
     };
@@ -666,6 +672,35 @@ pub fn lsm_link(ctx: LsmContext) -> i32 {
     }
     let old_dentry: *const u8 = ctx.arg(0);
     source_denied(old_dentry)
+}
+
+/// `tp_fork` runs when the child already exists and cannot refuse it, and a
+/// child with no key is allowed everything. So reserve its key here, and fail
+/// the `fork` of a tracked task when the map has no room.
+#[lsm(hook = "task_alloc")]
+pub fn lsm_task_alloc(ctx: LsmContext) -> i32 {
+    let prior: i64 = ctx.arg(2);
+    if prior != 0 {
+        if (-4095..=0).contains(&prior) {
+            return prior as i32;
+        }
+        return 0;
+    }
+    let Some(info) = tracked_for_current() else {
+        return 0;
+    };
+    let pending = bpf_get_current_pid_tgid() as u32 | PENDING_FORK_BIT;
+    if PROC_STATE.insert(&pending, &info, 0).is_err() {
+        bump(Stat::MapFull);
+        return eagain();
+    }
+    0
+}
+
+/// `-EAGAIN` (`-11`), what `fork` returns at a task limit.
+#[inline(always)]
+fn eagain() -> i32 {
+    neg_errno(0xffff_fff5)
 }
 
 #[inline(always)]

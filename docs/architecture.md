@@ -58,7 +58,7 @@ On a hit, the probe fills `ts_ns` from `bpf_ktime_get_ns`, `tid` and `pid` (tgid
 
 Path copies use `bpf_probe_read_user_str_bytes` into a 200-byte buffer. A null pointer or a failed read returns with no event, does not increment `dropped`, and increments `path_fault`. Connect reads the address family first. If that read fails, there is no event. If it succeeds, the event is still emitted when the rest of the copy fails. In that case `target` stays zero and userspace formats it as `af0`, while `flags` still holds the family. A successful copy is 16 bytes for `AF_INET` (2), 28 for `AF_INET6` (10), or 64 for `AF_UNIX` (1). Any other family stores only the 2-byte family.
 
-Fork inserts `{ root_tgid, ppid: parent tgid, starttime: 0 }` under the child thread id. If the insert fails, `map_full` increments and the fork event is still emitted. A summed `map_full` increase exits the process. The insert flags are `0`, so a colliding key is replaced and its `starttime` is cleared back to 0. The next scan treats 0 as “not yet stamped” and does not discard the key for that reason.
+Fork inserts `{ root_tgid, ppid: parent tgid, starttime: 0 }` under the child thread id. If the insert fails, `map_full` increments and the fork event is still emitted. With the LSM hooks attached, `lsm_task_alloc` reserves that slot first, under the parent thread id with `PENDING_FORK_BIT`, and fails the `fork` with `EAGAIN` when it cannot. A summed `map_full` increase is logged and the process stays up. The insert flags are `0`, so a colliding key is replaced and its `starttime` is cleared back to 0. The next scan treats 0 as “not yet stamped” and does not discard the key for that reason.
 
 The ring write increments per-CPU `emitted` on success and `dropped` on failure. Userspace sums them.
 
@@ -207,4 +207,4 @@ Detection gaps and false positives are in [events-and-detection.md](events-and-d
 
 ## Lifetime
 
-The links belong to the daemon process and nothing is pinned under bpffs, so a stop, restart, crash, or `map_full` exit leaves the machine with no hooks until the next start. This is deliberate: a pinned LSM program with an empty `TRACKED` map would allow every call. `scripts/install.sh` covers an upgrade by attaching the new build before it restarts the service. See [usage.md](usage.md).
+The links belong to the daemon process and nothing is pinned under bpffs, so a stop, restart, or crash leaves the machine with no hooks until the next start. This is deliberate: a pinned LSM program with an empty `TRACKED` map would allow every call. `scripts/install.sh` covers an upgrade by attaching the new build before it restarts the service. See [usage.md](usage.md).
