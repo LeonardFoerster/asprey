@@ -404,7 +404,8 @@ fn main() -> anyhow::Result<()> {
     load::set_env_prefix_deny(&mut probe, env_prefix)?;
     let path_rules = load::fill_deny(&mut probe, &deny_names)?;
     let home = std::env::var("HOME").ok();
-    let report = prepare_pin_report(home.as_deref(), &deny_names, &policy);
+    let enforcing = !deny_names.is_empty() || env_prefix;
+    let report = prepare_pin_report(home.as_deref(), &deny_names, &policy, enforcing);
     if report.missing_required {
         anyhow::bail!("required deny inode was not pinned. Refusing to attach");
     }
@@ -739,6 +740,7 @@ fn main() -> anyhow::Result<()> {
                 home.as_deref(),
                 &deny_names,
                 &policy,
+                enforcing,
                 &mut last_inodes,
             );
             next_discover = Instant::now() + discover_every;
@@ -871,6 +873,7 @@ fn prepare_pin_report(
     home: Option<&str>,
     deny_names: &[String],
     policy: &Policy,
+    enforcing: bool,
 ) -> asprey_core::PinReport {
     let candidates = plan_pin_candidates(
         home,
@@ -878,6 +881,7 @@ fn prepare_pin_report(
         deny_names,
         &policy.sensitive_suffixes,
         &policy.sensitive_component_paths,
+        enforcing,
     );
     let expanded = load::expand_pin_dirs(&candidates);
     let present = load::present_pins(&expanded);
@@ -1033,9 +1037,10 @@ fn refresh_inode_pins(
     home: Option<&str>,
     deny_names: &[String],
     policy: &Policy,
+    enforcing: bool,
     last: &mut (usize, usize, usize, usize, usize),
 ) {
-    let report = prepare_pin_report(home, deny_names, policy);
+    let report = prepare_pin_report(home, deny_names, policy, enforcing);
     if report.missing_required {
         log::error!("inode pin required path missing");
     }

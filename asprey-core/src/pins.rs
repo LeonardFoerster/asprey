@@ -35,16 +35,25 @@ const PIN_CAP: usize = MAX_DENY_INODES as usize;
 /// `operator_homes` are the other login homes. The unit runs as root, so
 /// `home` there is `/root`, and the operator's credentials are under these.
 /// Their paths are optional: a user without `.ssh` does not refuse the attach.
+///
+/// An inode rule refuses the open whatever its class says, so a run that is
+/// not `enforcing` (no deny name and no `.env` prefix deny) plans only
+/// Asprey's own directories. It is one switch and not one per class: the
+/// shipped file marks suffixes and component paths `log` and relies on the pin.
 pub fn plan_pin_candidates(
     home: Option<&str>,
     operator_homes: &[String],
     deny_names: &[String],
     suffixes: &[String],
     component_paths: &[String],
+    enforcing: bool,
 ) -> Vec<PinCandidate> {
     let mut out = Vec::new();
     push_unique(&mut out, "/etc/asprey".to_string(), false);
     push_unique(&mut out, "/var/log/asprey".to_string(), false);
+    if !enforcing {
+        return out;
+    }
     if !deny_names.is_empty() {
         push_unique(&mut out, "/etc/ld.so.preload".to_string(), false);
     }
@@ -245,7 +254,8 @@ mod tests {
         let names = vec![".ssh".to_string(), "id_ed25519".to_string()];
         let suffixes = vec!["/etc/shadow".to_string(), "/etc/sudoers.d".to_string()];
         let sequences = vec![".config/gh".to_string()];
-        let candidates = plan_pin_candidates(Some("/home/a"), &[], &names, &suffixes, &sequences);
+        let candidates =
+            plan_pin_candidates(Some("/home/a"), &[], &names, &suffixes, &sequences, true);
         let ssh = candidates
             .iter()
             .find(|c| c.path == "/home/a/.ssh")
@@ -306,7 +316,7 @@ mod tests {
     #[test]
     fn pin_plan_keeps_ssh_required_when_home_is_root() {
         let names = vec![".ssh".to_string()];
-        let candidates = plan_pin_candidates(Some("/root"), &[], &names, &[], &[]);
+        let candidates = plan_pin_candidates(Some("/root"), &[], &names, &[], &[], true);
         let matches: Vec<_> = candidates
             .iter()
             .filter(|candidate| candidate.path == "/root/.ssh")
@@ -320,11 +330,22 @@ mod tests {
         let names = vec![".ssh".to_string()];
         let sequences = vec![".config/gh".to_string()];
         let homes = vec!["/home/a".to_string()];
-        let candidates = plan_pin_candidates(Some("/root"), &homes, &names, &[], &sequences);
+        let candidates = plan_pin_candidates(Some("/root"), &homes, &names, &[], &sequences, true);
         for path in ["/home/a/.config/gh", "/home/a/.ssh"] {
             let pin = candidates.iter().find(|c| c.path == path).unwrap();
             assert!(!pin.required, "{path}");
         }
+    }
+
+    #[test]
+    fn pin_plan_of_an_observe_only_run_keeps_only_asprey_paths() {
+        let suffixes = vec!["/etc/shadow".to_string()];
+        let sequences = vec![".config/gh".to_string()];
+        let homes = vec!["/home/a".to_string()];
+        let candidates =
+            plan_pin_candidates(Some("/root"), &homes, &[], &suffixes, &sequences, false);
+        let paths: Vec<&str> = candidates.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, ["/etc/asprey", "/var/log/asprey"]);
     }
 
     fn key(subvol: u64, ino: u64) -> InodeKey {
