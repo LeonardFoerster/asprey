@@ -9,7 +9,7 @@
 use std::collections::{HashMap as StdHashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{File, OpenOptions};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -19,9 +19,9 @@ use asprey_common::{
     StealthConfig, TrackedProc,
 };
 use asprey_core::{
-    BtrfsOffsets, PinCandidate, PinReport, btrfs_offsets, held_first, insert_order, link_only_keys,
-    new_hits, pin_list_sha256, retained_keys, stale_keys, superblock_dev, validate_deny_layout,
-    validate_extended_layout,
+    BtrfsOffsets, PinCandidate, PinReport, ProjectException, btrfs_offsets, held_first,
+    insert_order, link_only_keys, new_hits, pin_list_sha256, retained_keys, stale_keys,
+    superblock_dev, validate_deny_layout, validate_extended_layout,
 };
 use aya::maps::{Array, HashMap, MapData, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya::programs::{Lsm, TracePoint};
@@ -36,6 +36,9 @@ pub struct Probe {
     pub prefix_on: Array<MapData, u8>,
     pub inodes: HashMap<MapData, InodeKey, u8>,
     pub inode_hits: PerCpuHashMap<MapData, InodeKey, u64>,
+    allow: HashMap<MapData, InodeKey, u8>,
+    /// Keeps each excepted directory's inode number from being reused.
+    allow_held: Vec<File>,
     /// The probe reads btrfs subvolume IDs, so the keys carry them.
     pub subvol_keys: bool,
     /// The pinned path behind each key, for the denial report.
@@ -233,6 +236,10 @@ fn load_with(
         ebpf.take_map("INODE_HITS")
             .ok_or_else(|| anyhow::anyhow!("INODE_HITS map missing"))?,
     )?;
+    let allow = HashMap::try_from(
+        ebpf.take_map("ALLOW_DIRS")
+            .ok_or_else(|| anyhow::anyhow!("missing map ALLOW_DIRS"))?,
+    )?;
     let stealth = Array::try_from(
         ebpf.take_map("STEALTH_CFG")
             .ok_or_else(|| anyhow::anyhow!("STEALTH_CFG map missing"))?,
@@ -261,6 +268,8 @@ fn load_with(
         held: StdHashMap::new(),
         moved: HashSet::new(),
         link_only: HashSet::new(),
+        allow,
+        allow_held: Vec::new(),
         stealth,
         stats,
         events,
@@ -382,6 +391,75 @@ pub fn fill_deny(probe: &mut Probe, names: &[String]) -> anyhow::Result<usize> {
         inserted += 1;
     }
     Ok(inserted)
+}
+
+/// Write `ALLOW_DIRS`, once, at attach. A directory that cannot be used is
+/// skipped with a warning, which refuses more and never less. No symlink is
+/// followed, so a path cannot be pointed at a wider directory.
+pub fn fill_exceptions(probe: &mut Probe, exceptions: &[ProjectException]) -> anyhow::Result<()> {
+    if exceptions.is_empty() {
+        return Ok(());
+    }
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|err| anyhow::anyhow!("read /proc/self/mountinfo: {err}. Refusing to attach"))?;
+    for exception in exceptions {
+        let path = exception.path.as_str();
+        let skip = |why: &str| log::warn!("exception {path:?} not applied: {why}");
+        let dir = match open_without_links(path) {
+            Ok(dir) => dir,
+            Err(err) => {
+                skip(&err.to_string());
+                continue;
+            }
+        };
+        let Some((key, unsure, file)) = inode_key(&mountinfo, path, probe.subvol_keys) else {
+            skip("its inode cannot be read");
+            continue;
+        };
+        if unsure {
+            skip("btrfs without a subvolume ID would also except other directories");
+            continue;
+        }
+        if file.metadata()?.ino() != dir.metadata()?.ino() {
+            skip("it changed while being read");
+            continue;
+        }
+        probe
+            .allow
+            .insert(key, exception.bits(), 0)
+            .map_err(|err| anyhow::anyhow!("insert exception: {err}. Refusing to attach"))?;
+        probe.allow_held.push(file);
+        log::info!(
+            "exception path={path:?} names={}",
+            exception.names.join(",")
+        );
+    }
+    Ok(())
+}
+
+/// An `O_PATH` descriptor on the directory `path` names, with no symlink
+/// anywhere in it.
+fn open_without_links(path: &str) -> std::io::Result<File> {
+    let path = CString::new(path)?;
+    // SAFETY: `open_how` is plain integers, and zero is its default.
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+    how.resolve = libc::RESOLVE_NO_SYMLINKS;
+    // SAFETY: a NUL-terminated path, and `how` with its own size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            &how,
+            std::mem::size_of::<libc::open_how>(),
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a new descriptor that nothing else owns.
+    Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
 /// Result of one `INODE_RULES` fill.
@@ -1014,6 +1092,80 @@ mod rename_tests {
             // SAFETY: as above.
             unsafe { libc::mkfifo(c_path(&format!("{new}.pipe")).as_ptr(), 0o600) } != 0,
         ]
+    }
+
+    /// Needs root and BPF LSM. `app` is excepted for `.env`, `other` is not.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn an_exception_opens_env_files_in_one_project_only() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("asprey-allow-{}", std::process::id()));
+        let dir = dir.as_path();
+        let at = |name: &str| dir.join(name);
+        for name in ["app/.ssh", "app/sub", "other/proj"] {
+            std::fs::create_dir_all(at(name)).unwrap();
+        }
+        for name in [
+            "app/.ssh/.env",
+            "other/.env",
+            "other/proj/.env",
+            "app/credentials",
+        ] {
+            std::fs::write(at(name), b"x").unwrap();
+        }
+        symlink(at("other/.env"), at("app/sub/.env")).unwrap();
+
+        let mut probe = load(true).unwrap();
+        set_env_prefix_deny(&mut probe, true).unwrap();
+        let names = [".ssh", ".envrc", "credentials"].map(str::to_string);
+        fill_deny(&mut probe, &names).unwrap();
+        let exception = ProjectException {
+            path: at("app").to_str().unwrap().to_string(),
+            names: vec![".env".to_string()],
+        };
+        fill_exceptions(&mut probe, &[exception]).unwrap();
+
+        let results = as_tracked(&mut probe, || {
+            let write = |name: &str| std::fs::write(at(name), b"x").is_ok();
+            let read = |name: &str| std::fs::read(at(name)).is_ok();
+            let rename = |from: &str, to: &str| std::fs::rename(at(from), at(to)).is_ok();
+            let link = |from: &str, to: &str| std::fs::hard_link(at(from), at(to)).is_ok();
+            let allowed = [
+                ("create", write("app/.env")),
+                ("read", read("app/.env")),
+                ("nested", write("app/sub/.env.local")),
+                (
+                    "atomic write",
+                    write("app/tmp") && rename("app/tmp", "app/.env"),
+                ),
+            ];
+            let refused = [
+                ("outside", read("other/.env")),
+                ("create outside", write("other/.env.new")),
+                ("ssh inside", read("app/.ssh/.env")),
+                ("credential inside", read("app/credentials")),
+                ("envrc", write("app/.envrc")),
+                ("symlink out", read("app/sub/.env")),
+                ("rename out", rename("app/.env", "other/leak")),
+                ("rename to plain", rename("app/.env", "app/plain")),
+                ("link to plain", link("app/.env", "other/leak2")),
+                ("link in", link("other/.env", "app/.env.stolen")),
+                ("rename in", rename("other/.env", "app/.env.stolen")),
+                ("directory in", rename("other/proj", "app/proj")),
+                ("move project", rename("app", "moved")),
+            ];
+            let deleted = std::fs::remove_file(at("app/.env")).is_ok();
+            (allowed, refused, deleted)
+        });
+        let (allowed, refused, deleted) = results;
+        for (what, ok) in allowed {
+            assert!(ok, "should be allowed: {what}");
+        }
+        for (what, ok) in refused {
+            assert!(!ok, "should be refused: {what}");
+        }
+        assert!(deleted);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Needs root and BPF LSM.

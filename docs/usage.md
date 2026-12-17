@@ -220,6 +220,24 @@ The pins cover `HOME` and every directory directly under `/home`, because the un
 
 A pin follows its file. The daemon holds a descriptor on each pinned inode, so a pinned file that is renamed, or whose parent directory is renamed, stays denied; `retained` counts them. When the map is full, the current pins of explicit paths and real children come first, then these, then symlinked children, those already pinned before new ones. A file pinned only through a symlinked child is not retained: its key goes when the link does, or when it is renamed out of the link's reach. A renamed file that does not fit is dropped and is not pinned again under its new name. The key is removed when the file is deleted. A file moved out of a pinned directory therefore stays denied until the daemon restarts, and a file renamed before a restart is not pinned again. The descriptors can make an unmount report a busy filesystem. A tracked task also cannot rename or hard link a pinned file or a name that is denied, such as `.env.example`, and cannot rename, hard link, or symlink onto one: all return `ENOENT`. That includes an atomic write, a temporary file renamed over the name. Nor can it create, delete, truncate by path, `chmod`, or `chown` such a name, so it cannot write a `.env` from a template or remove a checkout that holds one. The same applies to the direct entries of a pinned directory, including one that a symlink in a credential directory points to. These hooks need Linux 5.12 or later.
 
+## Project exceptions
+
+```yaml
+exceptions:
+  - path: /srv/work/app
+    names: [".env", ".envrc"]
+```
+
+Below a listed directory, a tracked agent may create, read, change, and delete the listed names. `.env` also covers `.env.*`. An exception gives **every tracked agent** those names in that directory. Nothing else is excepted: `.ssh` inside the project, credential filenames, keys, pinned paths, running a file, and `connect` are refused as before.
+
+`path` is absolute, without `.` or `..`, and is not `/`, `/root`, `/home`, or a home directory. At most 64 entries. A bad entry refuses to attach. Only a boot-file run reads them, and only when the deny hooks are attached.
+
+The directory is resolved once, at attach, without following any symlink, and is then identified by inode. One that is missing, reached through a symlink, or on btrfs without subvolume IDs logs `exception path=… not applied` and stays protected. Restart the daemon after creating or replacing a listed directory.
+
+A tracked agent cannot rename or replace a listed directory, move a directory from outside into it, or rename or link an excepted file to a name that is not excepted. It can rename a directory **above** a listed one, and after a restart the path then names whatever it finds there.
+
+The event line says `log` for an open that an exception may allow, including a relative `.env` whose directory is not known.
+
 ## Check a boot file
 
 ```bash
@@ -229,7 +247,7 @@ sudo asprey check-config
 
 Without a path it reads `/etc/asprey/config.yml`, which needs root. A missing default file checks the compiled example, as the daemon would. It loads no eBPF object, writes nothing, and does not read the maps of a running daemon.
 
-The report lists the denied names, whether the `.env` prefix is denied, the path classes planned for inode pins, and what is matched but not blocked. A pinned path that does not exist on the machine is still listed. A `warning:` line names each built-in name or path that the file does not deny, and says when it denies nothing.
+The report lists the denied names, whether the `.env` prefix is denied, the path classes planned for inode pins, and what is matched but not blocked. A pinned path that does not exist on the machine is still listed. A `warning:` line names each built-in name or path that the file does not deny, says when it denies nothing, and names each project exception.
 
 | Exit status | Meaning |
 | --- | --- |

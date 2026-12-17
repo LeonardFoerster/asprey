@@ -230,7 +230,7 @@ A later change compiles `configs/example.yml` and uses it when `/etc/asprey/conf
 
 ### 8. Per-project exceptions for env files
 
-- [ ] Open. Answer "Decide first" with the operator before editing.
+- [x] Done. The three `exceptions::` tests passed. `./scripts/check.sh` exited 0 (234 tests). The root test `an_exception_opens_env_files_in_one_project_only` and the six other root tests passed (7 passed, 0 failed). The first two versions of the walk failed the verifier limit of 1,000,000 instructions. The dentry walks are now `bpf_loop` callbacks (`name_step`, `above_step`).
 
 **Use case.** An agent working in one named project may create and read that project's `.env` files, so the operator does not have to remove the rule for every directory.
 

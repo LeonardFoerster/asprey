@@ -58,6 +58,8 @@ sudo ./target/release/asprey --pid <agent-pid> --log-file /tmp/asprey.json --sta
 
 With no selector flag, Asprey reads `/etc/asprey/config.yml`, or the compiled [`configs/example.yml`](configs/example.yml) when that file is missing. A `--pid`, `--name`, `--cgroup`, or `--auto` on the command line ignores both files. A service unit is in [`packaging/asprey.service`](packaging/asprey.service). `sudo ./scripts/install.sh` builds the release daemon, installs `/usr/bin/asprey` and the unit, and restarts the service. A first install places `configs/config.yml` at `/etc/asprey/config.yml`. A later run keeps that file, so new shipped rules are not applied to it. `--replace-config` installs the repo file and leaves the old one as `config.yml.bak-<time>`. A running service keeps enforcing until the new build has attached. The field list for the identity line that journal prints before `attached` is in [docs/usage.md](docs/usage.md).
 
+A boot file can list project directories where agents may use `.env` files. See [usage](docs/usage.md#project-exceptions).
+
 `asprey check-config [FILE]` shows what a boot file would block without attaching, and exits `1` when that is less than the built-in lists. See [usage](docs/usage.md#check-a-boot-file).
 
 ## What a run records

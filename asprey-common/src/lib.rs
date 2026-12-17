@@ -221,6 +221,32 @@ pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 
 pub const MAX_DENY_INODES: u32 = 1024;
 
+/// Cap on `ALLOW_DIRS`, the project directories with an exception.
+pub const MAX_ALLOW_DIRS: u32 = 64;
+/// `ALLOW_DIRS` value bits: `.env` and `.env.*`, and `.envrc`.
+pub const ALLOW_ENV: u8 = 1;
+pub const ALLOW_ENVRC: u8 = 2;
+
+/// The exception bit that can forgive a denied component, or 0 when none can.
+/// `name` holds at least the first six bytes, and `len` may be a truncated
+/// length.
+#[inline(always)]
+pub const fn exempt_bits(name: &[u8], len: usize) -> u8 {
+    if len < 4 || name.len() < 4 {
+        return 0;
+    }
+    if name[0] != b'.' || name[1] != b'e' || name[2] != b'n' || name[3] != b'v' {
+        return 0;
+    }
+    if len == 4 || (name.len() > 4 && name[4] == b'.') {
+        return ALLOW_ENV;
+    }
+    if len == 6 && name.len() >= 6 && name[4] == b'r' && name[5] == b'c' {
+        return ALLOW_ENVRC;
+    }
+    0
+}
+
 const _: () = assert!(core::mem::size_of::<Event>() == 256);
 const _: () = assert!(core::mem::align_of::<Event>() == 8);
 const _: () = assert!(core::mem::offset_of!(Event, comm) == 40);

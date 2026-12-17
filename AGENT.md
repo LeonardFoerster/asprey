@@ -99,6 +99,8 @@ Copy user memory only after the lookup hits. Paths are at most `TARGET_LEN` (200
 
 `lsm_sk_connect` walks a unix path with `bpf_loop` over one 108-byte kernel copy. A `while` over those bytes, a `memset` of the component key, or a copied key fails to load with E2BIG. The daemon then does not stay attached. Do not replace that callback with a byte loop.
 
+The dentry walks are `bpf_loop` too (`name_step`, `above_step`). As a `while` over 40 names, `lsm_file_open` passes the verifier limit of 1,000,000 instructions. Only the root tests load the programs, so run them after any change to `asprey-ebpf`.
+
 Program names are at most 15 characters: `on_fork`, `on_exit`, `on_exec`, `on_execat`, `on_open`, `on_open2`, `on_connect`. The eBPF panic handler loops. Do not allocate there.
 
 `RING_BUF_BYTES` (256 KiB) and `MAX_TRACKED` (16,384) are part of the overhead story. Do not raise them quietly.
@@ -335,7 +337,7 @@ Leave these in place unless the task names them.
 - Only SIGINT runs the detach log. SIGTERM and `SIGKILL` do not. A release panic aborts and also skips the log.
 - Probes are global. The miss path does not copy user memory, and the tracepoint still runs.
 - The offset constants are the x86_64 record. A kernel whose format file disagrees refuses to attach. One whose format file happens to match on another architecture has not been validated here.
-- There is no probe for read, write, mmap, unlink, bind, or accept. The deny hooks do refuse unlink and other changes to protected entries, without an event. There is no `sys_enter_open` and no `sched_process_exec`.
+- `ALLOW_DIRS` forgives only `.env` and `.envrc` names below a listed directory, for every tracked agent. Do not widen it to other names, exec, or connect. There is no probe for read, write, mmap, unlink, bind, or accept. The deny hooks do refuse unlink and other changes to protected entries, without an event. There is no `sys_enter_open` and no `sched_process_exec`.
 - Two daemons can attach. There is no pidfile and no exclusive lock.
 - `setrlimit(RLIMIT_MEMLOCK)` failure does not stop startup.
 - The unix deny walk is `bpf_loop`, not a byte loop. A `while` over the 108 path bytes makes `lsm_sk_connect` fail the verifier, and the process exits before it stays attached.

@@ -34,7 +34,7 @@ use asprey_core::{
     open_private_event_log, parse_agents, parse_config, parse_proc_stat, plan_pin_candidates,
     plan_reconcile, plan_sync_seed, read_cwd, read_info_with, read_install_entries, read_lossy,
     record_component_match, resolve, resolve_event, seed_agents, select_pins, select_tree,
-    task_dir, to_json_line, unblocked_path_classes, validate_trace_formats,
+    soften_excepted, task_dir, to_json_line, unblocked_path_classes, validate_trace_formats,
 };
 use aya::maps::MapError;
 use clap::Parser;
@@ -451,6 +451,9 @@ fn main() -> anyhow::Result<()> {
     let mut probe = load::load(denies_names || path_pins.any())?;
     load::set_env_prefix_deny(&mut probe, env_prefix)?;
     let path_rules = load::fill_deny(&mut probe, &deny_names)?;
+    if probe.hooks_attached() {
+        load::fill_exceptions(&mut probe, &run.exceptions)?;
+    }
     let home = std::env::var("HOME").ok();
     let report = prepare_pin_report(home.as_deref(), &deny_names, &policy, path_pins);
     if report.missing_required {
@@ -568,13 +571,20 @@ fn main() -> anyhow::Result<()> {
                 // not change it. A `files` entry still applies, and the
                 // stricter action wins.
                 let hit = policy.detection_hit(event.kind, &observation.target);
-                let decision = resolve_event(
+                let mut decision = resolve_event(
                     event.kind,
                     &observation.target,
                     hit,
                     run.actions.as_ref(),
                     &run.rules,
                     &run.files,
+                );
+                soften_excepted(
+                    &mut decision,
+                    event.kind,
+                    &observation.target,
+                    hit,
+                    &run.exceptions,
                 );
                 if decision.component_hit || decision.file_hit {
                     record_component_match(&mut observation);

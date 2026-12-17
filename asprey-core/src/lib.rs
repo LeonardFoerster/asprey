@@ -10,6 +10,7 @@ mod config;
 mod decode;
 mod discover;
 mod enforce;
+mod exceptions;
 mod identity;
 mod layout;
 mod observe;
@@ -48,6 +49,7 @@ pub use discover::{
 pub use enforce::{
     EnforceAction, EnforceGate, enforce_gate, enforcement_action, event_start_ticks,
 };
+pub use exceptions::{ProjectException, soften_excepted};
 pub use identity::{format_identity_line, gnu_build_id, sha256_hex};
 pub use layout::{
     BtrfsOffsets, btrfs_offsets, validate_deny_layout, validate_extended_layout,

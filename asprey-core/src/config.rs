@@ -14,6 +14,7 @@ use serde::de::{self, Deserializer};
 
 use asprey_common::{DENY_KEY_LEN, MAX_DENY_COMPONENTS};
 
+use crate::exceptions::{ProjectException, validate_exceptions};
 use crate::identity::sha256_hex;
 use crate::observe::EmitMode;
 use crate::policy::Policy;
@@ -81,6 +82,9 @@ pub struct FileConfig {
     /// exclusive with a non-empty `rules` list. `files` still applies.
     #[serde(default, deserialize_with = "deserialize_actions")]
     pub actions: Option<DetectionActions>,
+    /// Project directories where `.env` names are not refused.
+    #[serde(default)]
+    pub exceptions: Vec<ProjectException>,
 }
 
 /// YAML shape for `policy`. Its lists are added to [`Policy::builtin`], so a
@@ -288,6 +292,7 @@ pub struct ResolvedRun {
     /// Class map from the boot file, or `None` when the file was ignored
     /// or the key was omitted.
     pub actions: Option<DetectionActions>,
+    pub exceptions: Vec<ProjectException>,
     pub discover_ms: u64,
     pub stats_ms: u64,
     pub status_ms: u64,
@@ -309,6 +314,7 @@ pub fn parse_config(text: &str) -> Result<FileConfig, String> {
     let config = serde_saphyr::from_str::<FileConfig>(text).map_err(|err| err.to_string())?;
     validate_rules(&config.rules)?;
     validate_files(&config.files)?;
+    validate_exceptions(&config.exceptions)?;
     if config.actions.is_some() && !config.rules.is_empty() {
         return Err("actions and rules cannot both be set".to_string());
     }
@@ -417,6 +423,7 @@ fn flags_only(flags: FlagSet) -> ResolvedRun {
         rules: Vec::new(),
         files: Vec::new(),
         actions: None,
+        exceptions: Vec::new(),
         discover_ms: flags.discover_ms.unwrap_or(DEFAULT_DISCOVER_MS),
         stats_ms: flags.stats_ms.unwrap_or(DEFAULT_STATS_MS),
         status_ms: flags.status_ms.unwrap_or(DEFAULT_STATUS_MS),
@@ -456,6 +463,7 @@ fn from_file(file: FileConfig, flags: FlagSet) -> ResolvedRun {
         rules: file.rules,
         files: file.files,
         actions: file.actions,
+        exceptions: file.exceptions,
         discover_ms: flags
             .discover_ms
             .or(file.discover_ms)

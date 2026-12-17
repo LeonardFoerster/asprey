@@ -26,6 +26,8 @@ pub struct CheckReport {
     pub env_prefix: bool,
     /// Entries of the path classes planned for inode pins.
     pub pinned_paths: Vec<String>,
+    /// Each project exception, as `directory: names`.
+    pub exceptions: Vec<String>,
     /// What matches without being refused, with its action.
     pub not_blocked: Vec<String>,
     /// Each way the file protects less than the built-in lists.
@@ -56,6 +58,11 @@ impl CheckReport {
             format!("pinned paths: {}", list(&self.pinned_paths)),
             format!("matched but not blocked: {}", list(&self.not_blocked)),
         ];
+        lines.extend(
+            self.exceptions
+                .iter()
+                .map(|exception| format!("exception: {exception}")),
+        );
         lines.extend(
             self.warnings
                 .iter()
@@ -135,7 +142,17 @@ pub fn check_config(config: FileConfig) -> Result<CheckReport, String> {
         }
     }
 
+    let exceptions: Vec<String> = run
+        .exceptions
+        .iter()
+        .map(|exception| format!("{}: {}", exception.path, exception.names.join(" ")))
+        .collect();
+    for exception in &exceptions {
+        warnings.push(format!("every tracked agent is allowed in {exception}"));
+    }
+
     Ok(CheckReport {
+        exceptions,
         denied_names,
         env_prefix,
         pinned_paths,
@@ -208,6 +225,14 @@ actions:
         assert_eq!(report.warnings[0], "this file denies nothing");
         assert!(report.not_blocked.contains(&"rule:.ssh=kill".to_string()));
         assert!(report.pinned_paths.is_empty());
+    }
+
+    #[test]
+    fn an_exception_is_listed_and_counts_as_weaker() {
+        let text = format!("{ACTIONS}exceptions:\n  - path: /srv/app\n    names: [.env]\n");
+        let report = check(&text).unwrap();
+        assert_eq!(report.exceptions, ["/srv/app: .env"]);
+        assert_eq!(report.exit_status(), 1);
     }
 
     #[test]

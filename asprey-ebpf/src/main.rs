@@ -20,14 +20,14 @@
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use asprey_common::{
-    BINPRM_FILE_OFF, BTRFS_SUPER_MAGIC, Counters, DENTRY_INODE_OFF, DENTRY_NAME_OFF,
-    DENTRY_PARENT_OFF, DENY_KEY_LEN, Event, FILE_F_INODE_OFF, FILE_F_PATH_OFF, FORK_CHILD_PID_OFF,
-    INODE_I_INO_OFF, INODE_I_MODE_OFF, INODE_I_SB_OFF, InodeKey, KIND_CONNECT, KIND_EXEC,
-    KIND_EXIT, KIND_FORK, KIND_OPEN, MAX_DENY_COMPONENTS, MAX_DENY_INODES, MAX_TRACKED,
-    MOUNT_MNT_OFF, MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF, PATH_DENTRY_OFF, PATH_MNT_OFF,
-    PENDING_FORK_BIT, QSTR_NAME_OFF, RING_BUF_BYTES, SB_S_DEV_OFF, STEALTH_DIR_PARENTS,
-    STEALTH_PRELOAD_PARENT, SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF, TASK_TGID_OFF,
-    TrackedProc, VFSMOUNT_ROOT_OFF, membership_denies,
+    ALLOW_ENV, ALLOW_ENVRC, BINPRM_FILE_OFF, BTRFS_SUPER_MAGIC, Counters, DENTRY_INODE_OFF,
+    DENTRY_NAME_OFF, DENTRY_PARENT_OFF, DENY_KEY_LEN, Event, FILE_F_INODE_OFF, FILE_F_PATH_OFF,
+    FORK_CHILD_PID_OFF, INODE_I_INO_OFF, INODE_I_MODE_OFF, INODE_I_SB_OFF, InodeKey, KIND_CONNECT,
+    KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_OPEN, MAX_ALLOW_DIRS, MAX_DENY_COMPONENTS,
+    MAX_DENY_INODES, MAX_TRACKED, MOUNT_MNT_OFF, MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF,
+    PATH_DENTRY_OFF, PATH_MNT_OFF, PENDING_FORK_BIT, QSTR_NAME_OFF, RING_BUF_BYTES, SB_S_DEV_OFF,
+    STEALTH_DIR_PARENTS, STEALTH_PRELOAD_PARENT, SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF,
+    TASK_TGID_OFF, TrackedProc, VFSMOUNT_ROOT_OFF, exempt_bits, membership_denies,
 };
 use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{
@@ -90,6 +90,11 @@ static INODE_HITS: PerCpuHashMap<InodeKey, u64> =
 #[map]
 static INODE_RULES: HashMap<InodeKey, u8> = HashMap::with_max_entries(MAX_DENY_INODES, 0);
 
+/// Project directories with an exception, by inode. The value is the
+/// `ALLOW_*` bits forgiven below that directory.
+#[map]
+static ALLOW_DIRS: HashMap<InodeKey, u8> = HashMap::with_max_entries(MAX_ALLOW_DIRS, 0);
+
 /// Runtime stealth config (slot 0: daemon PID, slot 1: TUI client PID).
 #[map]
 static STEALTH_CFG: Array<StealthConfig> = Array::with_max_entries(2, 0);
@@ -97,10 +102,15 @@ static STEALTH_CFG: Array<StealthConfig> = Array::with_max_entries(2, 0);
 /// Stop at the root, or deny the call if the walk cannot finish.
 /// `WALK_EXHAUSTED_DENIES` is the direction. Deep tracked paths that are
 /// not secrets fail closed.
-const WALK_MAX: usize = 40;
+const WALK_MAX: u32 = 40;
 const WALK_ALLOW: u8 = 0;
 const WALK_DENY: u8 = 1;
 const WALK_CAP: u8 = 2;
+/// Allowed, but only because of an exception.
+const WALK_EXCEPTED: u8 = 3;
+/// A denied name that no exception forgives. Other non-zero results of
+/// `name_denied` are `ALLOW_*` bits.
+const NAME_HARD: u8 = 0x80;
 /// `sun_path` in `sockaddr_un`. The hook copies this many bytes once.
 const UNIX_PATH_MAX: u32 = 108;
 
@@ -483,11 +493,16 @@ fn finish_walk(code: u8) -> i32 {
     if code == WALK_CAP {
         bump(Stat::WalkCap);
     }
-    if code == WALK_ALLOW { 0 } else { enoent() }
+    if code == WALK_ALLOW || code == WALK_EXCEPTED {
+        0
+    } else {
+        enoent()
+    }
 }
 
 const S_IFMT: u16 = 0o170000;
 const S_IFBLK: u16 = 0o060000;
+const S_IFDIR: u16 = 0o040000;
 
 #[inline(always)]
 fn inode_is_block_dev(inode: *const u8) -> bool {
@@ -502,28 +517,138 @@ fn inode_is_block_dev(inode: *const u8) -> bool {
 }
 
 #[inline(always)]
-fn inode_denied(inode: *const u8) -> bool {
+fn inode_key(inode: *const u8) -> Option<InodeKey> {
     if inode.is_null() {
-        return false;
+        return None;
     }
-    let Ok(ino) = (unsafe { bpf_probe_read_kernel::<u64>(inode.add(INODE_I_INO_OFF).cast()) })
-    else {
-        return false;
-    };
-    let Some(sb) = read_ptr(inode, INODE_I_SB_OFF) else {
-        return false;
-    };
-    let Ok(dev) = (unsafe { bpf_probe_read_kernel::<u32>(sb.add(SB_S_DEV_OFF).cast()) }) else {
-        return false;
-    };
-    let Some(subvol) = btrfs_subvol(inode, sb) else {
-        return false;
-    };
-    let key = InodeKey {
+    let ino = unsafe { bpf_probe_read_kernel::<u64>(inode.add(INODE_I_INO_OFF).cast()) }.ok()?;
+    let sb = read_ptr(inode, INODE_I_SB_OFF)?;
+    let dev = unsafe { bpf_probe_read_kernel::<u32>(sb.add(SB_S_DEV_OFF).cast()) }.ok()?;
+    let subvol = btrfs_subvol(inode, sb)?;
+    Some(InodeKey {
         dev,
         _pad: 0,
         ino,
         subvol,
+    })
+}
+
+/// The `ALLOW_*` bits of this directory entry. 0 when it has no exception.
+#[inline(always)]
+fn allowed_bits(dentry: *const u8) -> u8 {
+    let Some(inode) = read_ptr(dentry, DENTRY_INODE_OFF) else {
+        return 0;
+    };
+    let Some(key) = inode_key(inode) else {
+        return 0;
+    };
+    unsafe { ALLOW_DIRS.get(&key).copied() }.unwrap_or(0)
+}
+
+/// The parent of `dentry`, crossing to the mountpoint at the root of `mnt`.
+/// `None` at the top.
+#[inline(always)]
+fn step_up(dentry: *const u8, mnt: &mut Option<*const u8>) -> Option<*const u8> {
+    if let Some(cur_mnt) = *mnt {
+        if let Some(mnt_root) = read_ptr(cur_mnt, VFSMOUNT_ROOT_OFF) {
+            if dentry == mnt_root {
+                let mount = cur_mnt.wrapping_sub(MOUNT_MNT_OFF);
+                let parent_mount = read_ptr(mount, MOUNT_PARENT_OFF)?;
+                if parent_mount == mount {
+                    return None;
+                }
+                let mountpoint = read_ptr(mount, MOUNT_MOUNTPOINT_OFF)?;
+                *mnt = Some(parent_mount.wrapping_add(MOUNT_MNT_OFF));
+                return Some(mountpoint);
+            }
+        }
+    }
+    let parent = read_ptr(dentry, DENTRY_PARENT_OFF)?;
+    // `dentry == d_parent` is the root.
+    if parent == dentry {
+        return None;
+    }
+    Some(parent)
+}
+
+/// The `bpf_loop` context of `exceptions_above`.
+#[repr(C)]
+struct Above {
+    dentry: u64,
+    /// 0 when the walk has no mount.
+    mnt: u64,
+    env: u32,
+    envrc: u32,
+}
+
+/// For each `ALLOW_*` bit, how many steps above `start` the highest directory
+/// with that exception is. 0 when there is none, so a directory does not
+/// except itself. `ALLOW_ENV` is in the low byte, `ALLOW_ENVRC` in the next.
+#[inline(never)]
+fn exceptions_above(start: *const u8, mnt: u64) -> u32 {
+    let mut above = Above {
+        dentry: start as u64,
+        mnt,
+        env: 0,
+        envrc: 0,
+    };
+    let step: fn(u64, *mut c_void) -> i64 = above_step;
+    unsafe {
+        bpf_loop(
+            WALK_MAX,
+            step as *mut c_void,
+            core::ptr::addr_of_mut!(above).cast(),
+            0,
+        );
+    }
+    (above.env & 0xff) | ((above.envrc & 0xff) << 8)
+}
+
+#[inline(never)]
+fn above_step(index: u64, ctx: *mut c_void) -> i64 {
+    let above = unsafe { &mut *ctx.cast::<Above>() };
+    let mut mnt = (above.mnt != 0).then_some(above.mnt as *const u8);
+    let Some(parent) = step_up(above.dentry as *const u8, &mut mnt) else {
+        return 1;
+    };
+    above.dentry = parent as u64;
+    above.mnt = mnt.map_or(0, |mnt| mnt as u64);
+    let bits = allowed_bits(parent);
+    if bits & ALLOW_ENV != 0 {
+        above.env = index as u32 + 1;
+    }
+    if bits & ALLOW_ENVRC != 0 {
+        above.envrc = index as u32 + 1;
+    }
+    0
+}
+
+/// Whether an exception above covers the name `found`, seen `steps` up.
+#[inline(always)]
+fn excepted_at(found: u8, steps: usize, exceptions: u32) -> bool {
+    let top = if found == ALLOW_ENV {
+        exceptions & 0xff
+    } else if found == ALLOW_ENVRC {
+        (exceptions >> 8) & 0xff
+    } else {
+        0
+    };
+    steps < top as usize
+}
+
+#[inline(always)]
+fn is_directory(dentry: *const u8) -> bool {
+    let Some(inode) = read_ptr(dentry, DENTRY_INODE_OFF) else {
+        return false;
+    };
+    let mode = unsafe { bpf_probe_read_kernel::<u16>(inode.add(INODE_I_MODE_OFF).cast()) };
+    mode.is_ok_and(|mode| mode & S_IFMT == S_IFDIR)
+}
+
+#[inline(always)]
+fn inode_denied(inode: *const u8) -> bool {
+    let Some(key) = inode_key(inode) else {
+        return false;
     };
     let value = unsafe { INODE_RULES.get(&key).copied() };
     if value != Some(1) {
@@ -583,7 +708,7 @@ pub fn lsm_open(ctx: LsmContext) -> i32 {
             return enoent();
         }
     }
-    finish_walk(file_denied(file))
+    finish_walk(file_denied(file, true))
 }
 
 #[lsm(hook = "inode_getattr")]
@@ -600,7 +725,7 @@ pub fn lsm_getattr(ctx: LsmContext) -> i32 {
             }
         }
     }
-    finish_walk(path_denied(path))
+    finish_walk(path_denied(path, true))
 }
 
 #[lsm(hook = "bprm_check_security")]
@@ -618,7 +743,7 @@ pub fn lsm_exec(ctx: LsmContext) -> i32 {
             return enoent();
         }
     }
-    finish_walk(file_denied(file))
+    finish_walk(file_denied(file, false))
 }
 
 #[lsm(hook = "socket_connect")]
@@ -674,10 +799,19 @@ pub fn lsm_rename(ctx: LsmContext) -> i32 {
     }
     let old_dentry: *const u8 = ctx.arg(1);
     let new_dentry: *const u8 = ctx.arg(3);
-    if entry_denied(old_dentry) != 0 {
+    // The listed directory is where the operator put it, so neither move it
+    // nor put something else in its place. And a directory from outside
+    // would bring its env files under the exception.
+    if allowed_bits(old_dentry) != 0 || allowed_bits(new_dentry) != 0 {
         return enoent();
     }
-    entry_denied(new_dentry)
+    if is_directory(old_dentry)
+        && exceptions_above(new_dentry, 0) != 0
+        && exceptions_above(old_dentry, 0) == 0
+    {
+        return enoent();
+    }
+    move_denied(old_dentry, new_dentry)
 }
 
 #[lsm(hook = "inode_link")]
@@ -688,10 +822,7 @@ pub fn lsm_link(ctx: LsmContext) -> i32 {
     }
     let old_dentry: *const u8 = ctx.arg(0);
     let new_dentry: *const u8 = ctx.arg(2);
-    if entry_denied(old_dentry) != 0 {
-        return enoent();
-    }
-    entry_denied(new_dentry)
+    move_denied(old_dentry, new_dentry)
 }
 
 /// A link at a protected name sends whoever reads it to the agent's file.
@@ -800,141 +931,183 @@ fn eagain() -> i32 {
 
 #[inline(always)]
 fn entry_denied(dentry: *const u8) -> i32 {
+    finish_walk(entry_walk(dentry))
+}
+
+/// Both names of a rename or link. A name let through by an exception may
+/// only take another such name, so it cannot be moved out.
+#[inline(always)]
+fn move_denied(old_dentry: *const u8, new_dentry: *const u8) -> i32 {
+    let from = entry_walk(old_dentry);
+    if finish_walk(from) != 0 {
+        return enoent();
+    }
+    let to = entry_walk(new_dentry);
+    if finish_walk(to) != 0 || (from == WALK_EXCEPTED && to != WALK_EXCEPTED) {
+        return enoent();
+    }
+    0
+}
+
+#[inline(always)]
+fn entry_walk(dentry: *const u8) -> u8 {
     if let Some(inode) = read_ptr(dentry, DENTRY_INODE_OFF) {
         if inode_denied(inode) {
-            return enoent();
+            return WALK_DENY;
         }
     }
     // A new entry has no inode yet, so a pinned directory is checked too.
     if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
         if let Some(inode) = read_ptr(parent, DENTRY_INODE_OFF) {
             if inode_denied(inode) {
-                return enoent();
+                return WALK_DENY;
             }
         }
     }
-    finish_walk(dentry_denied(dentry))
+    dentry_denied(dentry)
 }
 
 /// The name walk for a hook that gets a dentry and no mount. It stops at the
 /// root of that filesystem.
-#[inline(never)]
+#[inline(always)]
 fn dentry_denied(start: *const u8) -> u8 {
     if start.is_null() {
         return WALK_ALLOW;
     }
-    let env_prefix = prefix_env_armed();
-    let mut dentry = start;
-    let mut steps = 0;
-    while steps < WALK_MAX {
-        if name_denied(dentry, env_prefix) {
-            return WALK_DENY;
-        }
-        let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) else {
-            return WALK_ALLOW;
-        };
-        if parent == dentry {
-            return WALK_ALLOW;
-        }
-        dentry = parent;
-        steps += 1;
-    }
-    if asprey_common::WALK_EXHAUSTED_DENIES {
-        WALK_CAP
-    } else {
-        WALK_ALLOW
-    }
+    name_walk(start, 0, exceptions_above(start, 0))
 }
 
-fn file_denied(file: *const u8) -> u8 {
+fn file_denied(file: *const u8, exempt: bool) -> u8 {
     if file.is_null() {
         return WALK_ALLOW;
     }
-    path_denied(file.wrapping_add(FILE_F_PATH_OFF))
+    path_denied(file.wrapping_add(FILE_F_PATH_OFF), exempt)
 }
 
-/// Not inlined: one bounded loop, so the 512-byte stack is not shared with
-/// the unix path buffer. Walks both `d_parent` and `vfsmount` boundaries.
-#[inline(never)]
-fn path_denied(path: *const u8) -> u8 {
-    let env_prefix = prefix_env_armed();
-    let Some(mut dentry) = read_ptr(path, PATH_DENTRY_OFF) else {
+/// Walks both `d_parent` and `vfsmount` boundaries.
+#[inline(always)]
+fn path_denied(path: *const u8, exempt: bool) -> u8 {
+    let Some(dentry) = read_ptr(path, PATH_DENTRY_OFF) else {
         return WALK_ALLOW;
     };
-    let mut mnt = read_ptr(path, PATH_MNT_OFF);
-    let mut steps = 0;
-    while steps < WALK_MAX {
-        if name_denied(dentry, env_prefix) {
-            return WALK_DENY;
-        }
-        if let Some(cur_mnt) = mnt {
-            if let Some(mnt_root) = read_ptr(cur_mnt, VFSMOUNT_ROOT_OFF) {
-                if dentry == mnt_root {
-                    let mount = cur_mnt.wrapping_sub(MOUNT_MNT_OFF);
-                    let Some(parent_mount) = read_ptr(mount, MOUNT_PARENT_OFF) else {
-                        return WALK_ALLOW;
-                    };
-                    if parent_mount == mount {
-                        return WALK_ALLOW;
-                    }
-                    let Some(mountpoint) = read_ptr(mount, MOUNT_MOUNTPOINT_OFF) else {
-                        return WALK_ALLOW;
-                    };
-                    dentry = mountpoint;
-                    mnt = Some(parent_mount.wrapping_add(MOUNT_MNT_OFF));
-                    steps += 1;
-                    continue;
-                }
-            }
-        }
-        let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) else {
-            return WALK_ALLOW;
-        };
-        // `dentry == d_parent` is the root. Its name was just checked.
-        if parent == dentry {
-            return WALK_ALLOW;
-        }
-        dentry = parent;
-        steps += 1;
-    }
-    if asprey_common::WALK_EXHAUSTED_DENIES {
-        WALK_CAP
+    let mnt = read_ptr(path, PATH_MNT_OFF).map_or(0, |mnt| mnt as u64);
+    let exceptions = if exempt {
+        exceptions_above(dentry, mnt)
     } else {
+        0
+    };
+    name_walk(dentry, mnt, exceptions)
+}
+
+/// The `bpf_loop` context of `name_walk`.
+#[repr(C)]
+struct NameWalk {
+    dentry: u64,
+    /// 0 when the walk has no mount.
+    mnt: u64,
+    exceptions: u32,
+    env_prefix: u32,
+    excepted: u32,
+    code: u32,
+}
+
+/// Checks every name from `start` to the top.
+///
+/// `bpf_loop` and not a `while`: the verifier checks a loop body once per
+/// iteration, and 40 of `name_denied` pass its 1,000,000 instruction limit.
+///
+/// Not inlined, so the 512-byte stack is not shared with the unix path buffer.
+#[inline(never)]
+fn name_walk(start: *const u8, mnt: u64, exceptions: u32) -> u8 {
+    let mut walk = NameWalk {
+        dentry: start as u64,
+        mnt,
+        exceptions,
+        env_prefix: u32::from(prefix_env_armed()),
+        excepted: 0,
+        // Stays when the steps run out, or if `bpf_loop` fails.
+        code: u32::from(WALK_CAP),
+    };
+    let step: fn(u64, *mut c_void) -> i64 = name_step;
+    unsafe {
+        bpf_loop(
+            WALK_MAX,
+            step as *mut c_void,
+            core::ptr::addr_of_mut!(walk).cast(),
+            0,
+        );
+    }
+    let code = walk.code as u8;
+    if code == WALK_CAP && !asprey_common::WALK_EXHAUSTED_DENIES {
         WALK_ALLOW
+    } else {
+        code
     }
 }
 
-fn name_denied(dentry: *const u8, env_prefix: bool) -> bool {
+/// One name. Return 0 to go up, 1 to stop.
+#[inline(never)]
+fn name_step(index: u64, ctx: *mut c_void) -> i64 {
+    let walk = unsafe { &mut *ctx.cast::<NameWalk>() };
+    let dentry = walk.dentry as *const u8;
+    let found = name_denied(dentry, walk.env_prefix != 0);
+    if found != 0 {
+        if !excepted_at(found, index as usize, walk.exceptions) {
+            walk.code = u32::from(WALK_DENY);
+            return 1;
+        }
+        walk.excepted = 1;
+    }
+    let mut mnt = (walk.mnt != 0).then_some(walk.mnt as *const u8);
+    let Some(parent) = step_up(dentry, &mut mnt) else {
+        walk.code = u32::from(if walk.excepted != 0 {
+            WALK_EXCEPTED
+        } else {
+            WALK_ALLOW
+        });
+        return 1;
+    };
+    walk.dentry = parent as u64;
+    walk.mnt = mnt.map_or(0, |mnt| mnt as u64);
+    0
+}
+
+fn name_denied(dentry: *const u8, env_prefix: bool) -> u8 {
     let Some(name_ptr) = read_ptr(dentry, DENTRY_NAME_OFF + QSTR_NAME_OFF) else {
-        return false;
+        return 0;
     };
     // One extra byte so a 31-byte name (a key) is distinct from a longer one.
     let mut buf = [0u8; DENY_KEY_LEN + 1];
     let len = match unsafe { bpf_probe_read_kernel_str_bytes(name_ptr, &mut buf) } {
         Ok(bytes) => bytes.len(),
-        Err(_) => return false,
+        Err(_) => return 0,
     };
     if len == 0 {
-        return false;
+        return 0;
     }
     // Too long to be a key. The prefix needs only the first five bytes, which
     // a truncated read still has.
     if len > DENY_KEY_LEN - 1 {
-        return env_prefix && env_component_denied(&buf, len);
+        if env_prefix && env_component_denied(&buf, len) {
+            return forgivable(exempt_bits(&buf, len));
+        }
+        return 0;
     }
     let mut key = [0u8; DENY_KEY_LEN];
     clear_key(&mut key);
     key[..DENY_KEY_LEN - 1].copy_from_slice(&buf[..DENY_KEY_LEN - 1]);
-    if deny_hit(&key) {
-        return true;
-    }
-    if env_prefix && env_component_denied(&buf, len) {
-        return true;
+    if deny_hit(&key) || (env_prefix && env_component_denied(&buf, len)) {
+        return forgivable(exempt_bits(&buf, len));
     }
     if is_stealth_dentry(dentry, &buf, len) {
-        return true;
+        return NAME_HARD;
     }
-    false
+    0
+}
+
+#[inline(always)]
+fn forgivable(bits: u8) -> u8 {
+    if bits == 0 { NAME_HARD } else { bits }
 }
 
 /// `.env`, or `.env.` plus a suffix. `.envrc` has `buf[4] == b'r'`.
