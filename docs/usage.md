@@ -198,7 +198,7 @@ sudo ./scripts/install.sh
 
 Asprey is session-scoped. The programs are held by the daemon and are not pinned, so while no daemon is running nothing is denied. That is the case after `systemctl stop`, during `systemctl restart`, between a crash or a `map_full` exit and the `Restart=on-failure` start, and before the unit starts at boot. Agent processes that were running through a gap are picked up by the next `/proc` scan, and a descriptor they opened in the gap stays open.
 
-For an upgrade, `scripts/install.sh` covers the gap. When the service is running it first starts the new build as the transient unit `asprey-bridge`, waits for its `attached` line, then restarts the service and stops the bridge. A build that does not attach leaves the old service and the old boot file in place. A plain `systemctl restart` does none of this. Run the script from a shell Asprey does not track.
+For an upgrade, `scripts/install.sh` covers the gap. When the service is running, or an earlier bridge is, it first starts the new build as a transient unit `asprey-bridge-<pid>`, waits for its `attached` line, then restarts the service and stops every bridge. An existing `/etc/asprey/config.yml` is kept unless `--replace-config` is given. A build that does not attach leaves the old service and the old boot file in place. A plain `systemctl restart` does none of this. Run the script from a shell Asprey does not track.
 
 The script parses `configs/config.yml` before it writes. A file that does not parse is left unwritten, and the script exits before it replaces `/usr/bin/asprey` and before `systemctl restart`. `/etc/asprey` is mode `0700`. `/etc/asprey/config.yml` is mode `0600`, set with `fchmod` on the open descriptor, including when that inode already existed.
 

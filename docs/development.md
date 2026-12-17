@@ -75,7 +75,7 @@ Cargo.toml                 workspace
 rust-toolchain.toml
 policies/default.json      mirror of Policy::builtin(); not read unless --policy points here
 configs/example.yml        compiled default; used when /etc/asprey/config.yml is missing
-configs/config.yml         same run as the example; install.sh copies it to /etc/asprey/config.yml
+configs/config.yml         same run as the example; a first install.sh copies it to /etc/asprey/config.yml
 packaging/asprey.service   systemd system unit; ExecStart=/usr/bin/asprey, no flags
 scripts/install.sh         build, install-boot, /usr/bin/asprey, the unit, then restart
 scripts/smoke.sh           root functional check and open() timing

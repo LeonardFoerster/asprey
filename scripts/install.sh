@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Build the release daemon, place /etc/asprey/config.yml from configs/config.yml,
-# install /usr/bin/asprey and the unit, then restart asprey.service.
+# Build the release daemon, install /usr/bin/asprey and the unit, then restart
+# asprey.service. A first install places /etc/asprey/config.yml from
+# configs/config.yml. An existing boot file is kept, unless --replace-config
+# is given; then the old file stays next to it.
 # A boot file that does not parse exits before the binary is replaced and
 # before systemctl restart. The running service is left up.
 #
@@ -9,8 +11,19 @@
 # `attached`. A build the kernel rejects leaves the old service and the old
 # boot file in place. Run this from a shell Asprey does not track: a tracked
 # one cannot use sudo or read /etc/asprey.
-#   ./scripts/install.sh
+#   ./scripts/install.sh [--replace-config]
 set -euo pipefail
+
+replace_config=0
+for arg in "$@"; do
+  case "$arg" in
+    --replace-config) replace_config=1 ;;
+    *)
+      echo "usage: $0 [--replace-config]" >&2
+      exit 2
+      ;;
+  esac
+done
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
@@ -36,7 +49,8 @@ fi
 bin="$root/target/release/asprey"
 config=/etc/asprey/config.yml
 saved="$config.prev"
-bridge=asprey-bridge.service
+# One name per run, so a bridge left by a failed run is not taken for this one.
+bridge="asprey-bridge-$$.service"
 unit_tmp=$(mktemp)
 # Until the restart starts, a failure puts the old boot file back and stops
 # the bridge. After it, the bridge is the fallback and stays up.
@@ -59,13 +73,16 @@ trap cleanup EXIT
 # `systemctl restart` of a Type=simple unit returns before the probes attach,
 # so read this start's own journal for the line.
 wait_attached() {
-  local unit=$1 invocation
+  local unit=$1 invocation journal
   for _ in $(seq 1 120); do
     invocation=$(run_root systemctl show -p InvocationID --value "$unit")
-    if [[ -n "$invocation" ]] &&
-      run_root journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager |
-      grep -q 'attached; watching'; then
-      return 0
+    if [[ -n "$invocation" ]]; then
+      # Not piped into grep -q: that closes the pipe early, journalctl dies of
+      # SIGPIPE, and pipefail makes the match count as a failure.
+      journal=$(run_root journalctl "_SYSTEMD_INVOCATION_ID=$invocation" --no-pager)
+      if [[ "$journal" == *'attached; watching'* ]]; then
+        return 0
+      fi
     fi
     run_root systemctl is-active --quiet "$unit" || break
     sleep 0.5
@@ -80,12 +97,18 @@ if run_root test -f "$config"; then
 fi
 
 # Parse and place before any other root write. install-boot writes nothing
-# when parse_config fails, and set -e then skips restart.
-run_root "$bin" install-boot "$root/configs/config.yml"
+# when parse_config fails, and set -e then skips restart. A kept file goes
+# through it too, so the new build has read it before the service restarts.
+boot_source="$root/configs/config.yml"
+if [[ "$had_config" -eq 1 && "$replace_config" -eq 0 ]]; then
+  boot_source="$saved"
+fi
+run_root "$bin" install-boot "$boot_source"
 
+# A bridge left by an earlier run is enforcing too, service or no service.
+leftover=$(run_root systemctl list-units --state=active --no-legend 'asprey-bridge*.service')
 bridged=0
-if run_root systemctl is-active --quiet asprey.service; then
-  run_root systemctl reset-failed "$bridge" 2>/dev/null || true
+if [[ -n "$leftover" ]] || run_root systemctl is-active --quiet asprey.service; then
   run_root systemd-run --unit="$bridge" --property=User=root \
     --property=LogsDirectory=asprey "$bin"
   wait_attached "$bridge"
@@ -105,10 +128,20 @@ if ! wait_attached asprey.service; then
   fi
   exit 1
 fi
+# The service has attached. Every bridge, this run's or an older one, goes.
 if [[ "$bridged" -eq 1 ]]; then
-  run_root systemctl stop "$bridge"
+  run_root systemctl stop 'asprey-bridge*.service'
 fi
 if [[ "$had_config" -eq 1 ]]; then
-  run_root rm -f "$saved"
+  if [[ "$replace_config" -eq 1 ]]; then
+    kept="$config.bak-$(date +%Y%m%d-%H%M%S)"
+    run_root mv -f "$saved" "$kept"
+    echo "replaced $config; the old file is $kept"
+  else
+    run_root rm -f "$saved"
+    if ! run_root cmp -s "$config" "$root/configs/config.yml"; then
+      echo "kept $config, which differs from configs/config.yml; --replace-config installs that file"
+    fi
+  fi
 fi
 run_root systemctl status --no-pager asprey.service
