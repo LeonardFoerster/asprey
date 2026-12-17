@@ -284,8 +284,11 @@ pub fn tp_exit(ctx: TracePointContext) -> u32 {
     let _ = ctx;
     let tid = bpf_get_current_pid_tgid() as u32;
     // A `fork` that failed after `lsm_task_alloc` leaves its reservation.
-    if tracked_for_current().is_some() {
-        let _ = PROC_STATE.remove(&(tid | PENDING_FORK_BIT));
+    // Not gated on the thread being tracked: once its leader has exited, a
+    // thread without a key of its own no longer is.
+    let pending = tid | PENDING_FORK_BIT;
+    if unsafe { PROC_STATE.get(&pending) }.is_some() {
+        let _ = PROC_STATE.remove(&pending);
     }
     let Some(info) = (unsafe { PROC_STATE.get(&tid) }.copied()) else {
         return 0;

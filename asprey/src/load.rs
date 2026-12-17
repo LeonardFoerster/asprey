@@ -988,6 +988,36 @@ mod rename_tests {
         }
     }
 
+    /// Needs root and BPF LSM. The thread itself is not tracked, as one
+    /// without a key is not after its leader has exited.
+    #[test]
+    #[ignore = "needs root and BPF LSM"]
+    fn an_exiting_thread_frees_its_reservation_although_untracked() {
+        let mut probe = load(true).unwrap();
+        let reserved = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    // SAFETY: gettid has no arguments and cannot fail.
+                    let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+                    let reserved = tid | asprey_common::PENDING_FORK_BIT;
+                    let entry = TrackedProc {
+                        root_tgid: tid,
+                        ppid: 0,
+                        starttime: 0,
+                        degraded: 0,
+                        _pad: [0; 7],
+                    };
+                    probe.tracked.insert(reserved, entry, 0).unwrap();
+                    reserved
+                })
+                .join()
+                .unwrap()
+        });
+        // `join` can return just before the exit tracepoint has run.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(probe.tracked.get(&reserved, 0).is_err());
+    }
+
     /// Needs root and BPF LSM.
     #[test]
     #[ignore = "needs root and BPF LSM"]
