@@ -45,11 +45,17 @@ pub use discover::{
 };
 pub use enforce::{EnforceAction, EnforceGate, enforce_gate, enforcement_action};
 pub use identity::{format_identity_line, gnu_build_id, sha256_hex};
-pub use layout::{validate_deny_layout, validate_extended_layout, validate_trace_formats};
+pub use layout::{
+    BtrfsOffsets, btrfs_offsets, validate_deny_layout, validate_extended_layout,
+    validate_trace_formats,
+};
 pub use observe::{
     EmitMode, INTEREST_NOISE, Observation, interpret, record_component_match, to_json_line,
 };
-pub use pins::{PinCandidate, PinReport, pin_list_sha256, plan_pin_candidates, select_pins};
+pub use pins::{
+    PinCandidate, PinReport, new_hits, pin_list_sha256, plan_pin_candidates, select_pins,
+    stale_keys, superblock_dev,
+};
 pub use policy::{
     ALERT_METADATA_ENDPOINT, ALERT_SENSITIVE_PATH, ALERT_UNEXPECTED_EXEC, ALERT_UNUSUAL_CONNECT,
     Alert, DetectionHit, Policy, Severity, alerts_include_medium,
@@ -63,8 +69,8 @@ pub use report::{
 };
 pub use rules::{
     ComponentRule, DetectionActions, FileRule, MAX_FILE_RULES, RuleAction, RuleDecision,
-    component_path, deny_names, deny_names_for_actions, env_prefix_deny_enabled, resolve_action,
-    resolve_decision, resolve_event,
+    component_path, deny_names, deny_names_for_actions, deny_rules_from_policy,
+    env_prefix_deny_enabled, resolve_action, resolve_decision, resolve_event,
 };
 pub use status::{
     StatusCursor, StatusEvent, StatusPhase, StatusSample, StatusTracker, format_status_line,
@@ -265,5 +271,77 @@ mod tests {
     #[test]
     fn walk_cap_denies() {
         assert!(asprey_common::WALK_EXHAUSTED_DENIES);
+    }
+}
+
+#[cfg(test)]
+mod direction_tests {
+    use std::time::{Duration, Instant};
+
+    use asprey_common::stealth_hides;
+
+    use super::*;
+
+    #[test]
+    fn stealth_hides_asprey_only_under_etc_and_log() {
+        for (name, parent, hidden) in [
+            ("asprey", "etc", true),
+            ("asprey", "log", true),
+            ("asprey", "projects", false),
+            ("asprey", "logs", false),
+            ("ld.so.preload", "etc", true),
+            ("ld.so.preload", "bin", false),
+            ("asprey.service", "etc", false),
+        ] {
+            assert_eq!(
+                stealth_hides(name.as_bytes(), parent.as_bytes()),
+                hidden,
+                "{parent}/{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn selector_enforce_without_a_policy_refuses() {
+        let flags = FlagSet {
+            selector_present: true,
+            pids: vec![10],
+            enforce: true,
+            ..FlagSet::default()
+        };
+        let err = resolve(None, flags.clone()).unwrap_err();
+        assert!(err.contains("enforce requires a policy source"), "{err}");
+
+        let run = resolve(
+            None,
+            FlagSet {
+                policy_path: Some("policy.json".into()),
+                ..flags
+            },
+        )
+        .unwrap();
+        let rules = deny_rules_from_policy(&Policy::builtin());
+        assert!(run.enforce);
+        assert!(!rules.is_empty());
+        assert!(rules.iter().all(|rule| rule.action == RuleAction::Deny));
+        assert_eq!(
+            deny_names(&Policy::builtin(), None, &rules, &[])
+                .unwrap()
+                .len(),
+            rules.len()
+        );
+    }
+
+    #[test]
+    fn degraded_shows_as_alert_and_expires() {
+        let start = Instant::now();
+        let mut tracker =
+            StatusTracker::with_home(Duration::from_secs(1), Duration::from_secs(5), None);
+        tracker.degrade(start, "dropped=3 path_fault=0".to_string());
+        let sample = tracker.sample(start);
+        assert_eq!(sample.phase, StatusPhase::Alert);
+        assert_eq!(sample.detail, "dropped=3 path_fault=0");
+        let later = tracker.sample(start + Duration::from_secs(6));
+        assert_eq!(later.phase, StatusPhase::Idle);
     }
 }

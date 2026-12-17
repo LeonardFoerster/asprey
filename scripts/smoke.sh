@@ -101,6 +101,11 @@ if ! wait_log "$work/daemon.err" "attached"; then
   exit 1
 fi
 
+if ! grep -q "prevention=off reason=selector" "$work/daemon.err"; then
+  echo "selector run did not say prevention=off" >&2
+  exit 1
+fi
+
 touch "$work/go"
 if ! wait_file "$work/done"; then
   echo "agent did not finish" >&2

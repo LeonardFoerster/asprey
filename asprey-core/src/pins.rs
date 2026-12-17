@@ -4,9 +4,9 @@
 //! filesystem. Directory children are appended by the daemon after this list,
 //! so the 1,024 cap drops that tail first.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use asprey_common::MAX_DENY_INODES;
+use asprey_common::{InodeKey, MAX_DENY_INODES};
 
 use crate::sha256_hex;
 
@@ -31,8 +31,13 @@ const PIN_CAP: usize = MAX_DENY_INODES as usize;
 /// Explicit paths, in the order the cap must prefer. Duplicates are not pushed
 /// again. A later required join of the same path keeps the requirement:
 /// `HOME=/root` would otherwise lose it behind the earlier `/root` join.
+///
+/// `operator_homes` are the other login homes. The unit runs as root, so
+/// `home` there is `/root`, and the operator's credentials are under these.
+/// Their paths are optional: a user without `.ssh` does not refuse the attach.
 pub fn plan_pin_candidates(
     home: Option<&str>,
+    operator_homes: &[String],
     deny_names: &[String],
     suffixes: &[String],
     component_paths: &[String],
@@ -51,6 +56,14 @@ pub fn plan_pin_candidates(
     if let Some(home) = home {
         for sequence in component_paths {
             push_unique(&mut out, join_path(home, sequence), false);
+        }
+    }
+    for other in operator_homes {
+        for sequence in component_paths {
+            push_unique(&mut out, join_path(other, sequence), false);
+        }
+        for name in deny_names {
+            push_unique(&mut out, join_path(other, name), false);
         }
     }
     for sequence in component_paths {
@@ -125,6 +138,66 @@ pub fn select_pins(candidates: &[PinCandidate], present: &[&str]) -> PinReport {
     }
 }
 
+/// The `s_dev` of the mount that holds `path`, as the kernel encodes it
+/// (`major << 20 | minor`), from the text of `/proc/self/mountinfo`.
+///
+/// `stat` is not that number on btrfs: it reports one anonymous device per
+/// subvolume, and the hook reads the superblock's. `path` must be canonical.
+/// The longest mount point wins, and the later line wins a tie, which is the
+/// mount on top.
+pub fn superblock_dev(mountinfo: &str, path: &str) -> Option<u32> {
+    let mut best: Option<(usize, u32)> = None;
+    for line in mountinfo.lines() {
+        let mut fields = line.split(' ');
+        let (Some(dev), Some(point)) = (fields.nth(2), fields.nth(1)) else {
+            continue;
+        };
+        // mountinfo writes these four as octal escapes. Backslash is last.
+        let point = point
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        let holds = point == "/"
+            || path
+                .strip_prefix(point.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        if !holds || best.is_some_and(|(length, _)| length > point.len()) {
+            continue;
+        }
+        let (major, minor) = dev.split_once(':')?;
+        let dev = (major.parse::<u32>().ok()? << 20) | minor.parse::<u32>().ok()?;
+        best = Some((point.len(), dev));
+    }
+    best.map(|(_, dev)| dev)
+}
+
+/// Keys in the map that no current pin produces.
+pub fn stale_keys(in_map: &[InodeKey], wanted: &HashSet<InodeKey>) -> Vec<InodeKey> {
+    in_map
+        .iter()
+        .filter(|key| !wanted.contains(key))
+        .copied()
+        .collect()
+}
+
+/// Refusals since the last report, from running totals. `seen` is updated.
+/// A total that went down belongs to a key that was removed and added again.
+pub fn new_hits(
+    seen: &mut HashMap<InodeKey, u64>,
+    totals: &[(InodeKey, u64)],
+) -> Vec<(InodeKey, u64)> {
+    let mut out = Vec::new();
+    for &(key, total) in totals {
+        let before = seen.insert(key, total).unwrap_or(0);
+        let fresh = total.checked_sub(before).unwrap_or(total);
+        if fresh > 0 {
+            out.push((key, fresh));
+        }
+    }
+    out
+}
+
 /// SHA-256 of `paths` joined by `\n`. An empty list hashes the empty string.
 /// Order is part of the input.
 pub fn pin_list_sha256(paths: &[String]) -> String {
@@ -133,14 +206,35 @@ pub fn pin_list_sha256(paths: &[String]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PinCandidate, pin_list_sha256, plan_pin_candidates, select_pins};
+    use std::collections::{HashMap, HashSet};
+
+    use asprey_common::InodeKey;
+
+    use super::{
+        PinCandidate, new_hits, pin_list_sha256, plan_pin_candidates, select_pins, stale_keys,
+        superblock_dev,
+    };
+
+    #[test]
+    fn pin_device_is_the_superblock_not_the_subvolume() {
+        let info = "\
+28 1 0:37 /@ / rw - btrfs /dev/x rw
+40 28 0:37 /@log /var/log rw - btrfs /dev/x rw
+41 28 0:26 / /proc rw - proc proc rw
+50 28 8:2 / /mnt/a\\040b rw - ext4 /dev/y rw
+";
+        assert_eq!(superblock_dev(info, "/var/log/asprey"), Some(37));
+        assert_eq!(superblock_dev(info, "/var/logs"), Some(37));
+        assert_eq!(superblock_dev(info, "/proc"), Some(26));
+        assert_eq!(superblock_dev(info, "/mnt/a b/c"), Some((8 << 20) | 2));
+    }
 
     #[test]
     fn pin_plan_requires_home_ssh_and_prefers_explicit_paths() {
         let names = vec![".ssh".to_string(), "id_ed25519".to_string()];
         let suffixes = vec!["/etc/shadow".to_string(), "/etc/sudoers.d".to_string()];
         let sequences = vec![".config/gh".to_string()];
-        let candidates = plan_pin_candidates(Some("/home/a"), &names, &suffixes, &sequences);
+        let candidates = plan_pin_candidates(Some("/home/a"), &[], &names, &suffixes, &sequences);
         let ssh = candidates
             .iter()
             .find(|c| c.path == "/home/a/.ssh")
@@ -201,13 +295,51 @@ mod tests {
     #[test]
     fn pin_plan_keeps_ssh_required_when_home_is_root() {
         let names = vec![".ssh".to_string()];
-        let candidates = plan_pin_candidates(Some("/root"), &names, &[], &[]);
+        let candidates = plan_pin_candidates(Some("/root"), &[], &names, &[], &[]);
         let matches: Vec<_> = candidates
             .iter()
             .filter(|candidate| candidate.path == "/root/.ssh")
             .collect();
         assert_eq!(matches.len(), 1);
         assert!(matches[0].required);
+    }
+
+    #[test]
+    fn pin_plan_covers_operator_homes_when_the_daemon_home_is_root() {
+        let names = vec![".ssh".to_string()];
+        let sequences = vec![".config/gh".to_string()];
+        let homes = vec!["/home/a".to_string()];
+        let candidates = plan_pin_candidates(Some("/root"), &homes, &names, &[], &sequences);
+        for path in ["/home/a/.config/gh", "/home/a/.ssh"] {
+            let pin = candidates.iter().find(|c| c.path == path).unwrap();
+            assert!(!pin.required, "{path}");
+        }
+    }
+
+    fn key(subvol: u64, ino: u64) -> InodeKey {
+        InodeKey {
+            dev: 1,
+            _pad: 0,
+            ino,
+            subvol,
+        }
+    }
+
+    #[test]
+    fn stale_keys_tells_subvolumes_apart() {
+        let wanted = HashSet::from([key(258, 256)]);
+        let in_map = [key(258, 256), key(257, 256)];
+        assert_eq!(stale_keys(&in_map, &wanted), vec![key(257, 256)]);
+    }
+
+    #[test]
+    fn new_hits_reports_only_the_increase() {
+        let mut seen = HashMap::new();
+        let a = key(258, 300);
+        assert_eq!(new_hits(&mut seen, &[(a, 2)]), vec![(a, 2)]);
+        assert!(new_hits(&mut seen, &[(a, 2)]).is_empty());
+        assert_eq!(new_hits(&mut seen, &[(a, 5)]), vec![(a, 3)]);
+        assert_eq!(new_hits(&mut seen, &[(a, 1)]), vec![(a, 1)]);
     }
 
     #[test]

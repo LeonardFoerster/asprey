@@ -13,16 +13,16 @@ It is a student project for `x86_64` Linux, version `0.2.0`, written in Rust wit
 - An untracked process costs one map lookup. The probe copies user memory only after that hit. See [`asprey-ebpf/src/main.rs`](asprey-ebpf/src/main.rs).
 - A child stays tied to the agent that forked it. The log line shows that chain, such as `10:claude/11:bash`. See [`asprey-core/src/proctree.rs`](asprey-core/src/proctree.rs).
 - The rules run in ordinary Rust tests, with no root and no eBPF load. [`./scripts/check.sh`](scripts/check.sh) runs format, clippy, and those tests.
-- `deny` returns `EPERM` from a BPF LSM hook. `kill` is a `SIGKILL` afterward, and it does not undo the syscall that already started. See [`asprey-core/src/enforce.rs`](asprey-core/src/enforce.rs).
+- `deny` returns `ENOENT` from a BPF LSM hook. `kill` is a `SIGKILL` afterward, and it does not undo the syscall that already started. See [`asprey-core/src/enforce.rs`](asprey-core/src/enforce.rs).
 
 ```mermaid
 flowchart LR
     Proc["/proc scan and fork/exit"] -->|root and child tids| Tracked[("TRACKED map")]
     Probes["Tracepoints: exec, open, connect"] --> Tracked
     Tracked -->|hit| Ring["Ring buffer, 256 KiB"]
-    LSM["BPF LSM hooks"] -.->|DENY_COMP match| Eperm["Return EPERM"]
+    LSM["BPF LSM hooks"] -.->|DENY_COMP match| Enoent["Return ENOENT"]
     Ring --> Userspace["ProcTree and policy"]
-    Userspace --> JSON["JSON stream, v: 2"]
+    Userspace --> JSON["JSON stream, v: 3"]
     Userspace --> TUI["Terminal frame"]
     Userspace -.->|kill action| Kill["SIGKILL, gated"]
 ```
@@ -56,25 +56,27 @@ sudo ./target/release/asprey --pid <agent-pid> --log-file /tmp/asprey.json --sta
 
 `sudo ./scripts/smoke.sh` is a live observation check after that build. Ctrl-C (`SIGINT`) prints the counters and detaches. `SIGTERM` does not run that log. The kernel still drops the probes when the process exits.
 
-With no selector flag, Asprey reads `/etc/asprey/config.yml`, or the compiled [`configs/example.yml`](configs/example.yml) when that file is missing. A `--pid`, `--name`, `--cgroup`, or `--auto` on the command line ignores both files. A service unit is in [`packaging/asprey.service`](packaging/asprey.service). `sudo ./scripts/install.sh` builds the release daemon, places `configs/config.yml` at `/etc/asprey/config.yml`, installs `/usr/bin/asprey` and the unit, and restarts the service. The field list for the identity line that journal prints before `attached` is in [docs/usage.md](docs/usage.md).
+With no selector flag, Asprey reads `/etc/asprey/config.yml`, or the compiled [`configs/example.yml`](configs/example.yml) when that file is missing. A `--pid`, `--name`, `--cgroup`, or `--auto` on the command line ignores both files. A service unit is in [`packaging/asprey.service`](packaging/asprey.service). `sudo ./scripts/install.sh` builds the release daemon, places `configs/config.yml` at `/etc/asprey/config.yml`, installs `/usr/bin/asprey` and the unit, and restarts the service. A running service keeps enforcing until the new build has attached. The field list for the identity line that journal prints before `attached` is in [docs/usage.md](docs/usage.md).
 
 ## What a run records
 
 One JSON object per line, on stdout or `--log-file`. This line is the shape, with a sensitive open:
 
 ```json
-{"v":2,"ts_ns":0,"kind":"open","action":"open","pid":11,"tid":11,"ppid":10,"root_pid":10,"uid":1000,"comm":"bash","target":"/home/a/.ssh/config","access":"read","flags":0,"aux":0,"interest":"high","severity":"high","alerts":["sensitive_path"],"ancestors":"10:claude/11:bash"}
+{"v":3,"ts_ns":0,"kind":"open","action":"open","pid":11,"tid":11,"ppid":10,"root_pid":10,"uid":1000,"comm":"bash","target":"/home/a/.ssh/config","access":"read","flags":0,"aux":0,"interest":"high","severity":"high","alerts":["sensitive_path"],"ancestors":"10:claude/11:bash","enforced":""}
 ```
 
 On a terminal of at least 16 rows and 56 columns, stderr is a full-screen frame with one card per tracked agent. `↑`/`↓` or `j`/`k` moves focus, `Esc` returns to auto-focus, `p` pauses, and `q` quits. `--status` shows `IDLE`, `WATCHING`, `ALERT`, or `BLOCKED`. A pipe stays plain `env_logger` text. `RUST_LOG` filters that text and does not filter the JSON.
 
-Policy matches the syscall string as the process passed it. Paths are not canonicalized. Case-sensitive names miss `SSH` and `.Env`. The userspace matcher does not canonicalize. The dentry walk is the kernel object. The built-in lists are [`policies/default.json`](policies/default.json). `--policy` replaces those lists. The example boot file sets an actions map: names that identify a credential are `deny` (`sensitive_components`, `sensitive_component_prefixes`, and `sensitive_basenames`), and every other class is `log`. `kill` is not used for files. `.env` and `.env.local` are denied in the kernel when this file is the run. `.envrc` is denied because it is a basename, not because it is the prefix. `credentials`, `secrets.json`, and the other basenames are exact `PATH_RULES` keys, so a directory of that name is denied too. `/etc/shadow`, `/etc/sudoers`, and `.config/gh` are `log` on the class. The inode pin fails those opens. `SIGKILL` is not that control. `unexpected_exec`, `metadata_endpoint`, and `unusual_connect` stay `log`. `kill` remains legal on a custom `rules` entry and on a `files` path. The shipped file does not use it. `SIGKILL` does not fail the syscall that already entered, and it ends stealth for that process. On a command-line selector run, `--enforce` does not turn a built-in sensitive open into a kill. The alert codes, the noise filter, and the exact actions are in [docs/usage.md](docs/usage.md).
+Policy matches the syscall string as the process passed it. Paths are not canonicalized. Case-sensitive names miss `SSH` and `.Env`. The userspace matcher does not canonicalize. The dentry walk is the kernel object. The built-in lists are [`policies/default.json`](policies/default.json). `--policy` replaces those lists. The example boot file sets an actions map: names that identify a credential are `deny` (`sensitive_components`, `sensitive_component_prefixes`, and `sensitive_basenames`), and every other class is `log`. `kill` is not used for files. `.env` and `.env.local` are denied in the kernel when this file is the run. `.envrc` is denied because it is a basename, not because it is the prefix. `credentials`, `secrets.json`, and the other basenames are exact `PATH_RULES` keys, so a directory of that name is denied too. `/etc/shadow`, `/etc/sudoers`, and `.config/gh` are `log` on the class. The inode pin fails those opens. `SIGKILL` is not that control. `unexpected_exec`, `metadata_endpoint`, and `unusual_connect` stay `log`. `kill` remains legal on a custom `rules` entry and on a `files` path. The shipped file does not use it. `SIGKILL` does not fail the syscall that already entered, and it ends stealth for that process. On a command-line selector run, `--enforce` requires `--policy` and denies that policy's components. Without `--enforce` the run logs `prevention=off reason=selector`. The alert codes, the noise filter, and the exact actions are in [docs/usage.md](docs/usage.md).
 
 ## Limits
 
 - Startup checks the compiled `x86_64` tracefs offsets and refuses to attach when the kernel's format file disagrees.
 - A file path longer than 199 bytes is cut. A Unix socket path longer than 62 bytes is cut. `..` and paths relative to a directory fd stay as the syscall wrote them.
 - There is no probe for `read`, `write`, `mmap`, `unlink`, `bind`, or `accept`. DNS names are not recovered.
+- Coverage is the open, the exec, and the connect. A descriptor that is already open, inherited across `exec`, or passed in by an untracked process is not checked again, and no network address is denied. Metadata and port matches are detection only.
+- Nothing is pinned. While the daemon is stopped, restarting, or crashed, nothing is denied.
 - `TRACKED` holds 16,384 thread ids. The ring is one 256 KiB buffer.
 
 More of this is in [docs/events-and-detection.md](docs/events-and-detection.md).

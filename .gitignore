@@ -2,3 +2,4 @@
 **/*.rs.bk
 
 .worktrees/
+pentest.md

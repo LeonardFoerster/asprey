@@ -1,7 +1,7 @@
 //! Decide when a resolved action becomes a userspace signal.
 //!
 //! `kill` is applied after `interpret`, because the tracepoints run at
-//! `sys_enter` and cannot fail the syscall. `deny` returns `EPERM` from the
+//! `sys_enter` and cannot fail the syscall. `deny` returns `ENOENT` from the
 //! LSM hook and does not signal. `log` stays an alert. Metadata connects and
 //! medium alerts stay observations unless the boot file's `actions` map sets
 //! that class to `kill`.

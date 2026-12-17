@@ -206,6 +206,42 @@ pub fn validate_extended_layout(btf: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Byte offsets the probe needs to read a btrfs inode's subvolume ID.
+/// Unlike the offsets above they are not compiled in: btrfs structs move
+/// with the kernel config, so the loader hands these to the probe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BtrfsOffsets {
+    pub s_magic: u64,
+    pub vfs_inode: u64,
+    pub root: u64,
+    pub root_id: u64,
+}
+
+/// `Err` when vmlinux BTF does not describe btrfs, as when it is a module.
+pub fn btrfs_offsets(btf: &[u8]) -> Result<BtrfsOffsets, String> {
+    let parsed = parse_btf(btf)?;
+    let field = |type_id: u32, owner: &str, name: &str| {
+        parsed
+            .find_field(type_id, &[name], 0, 0)?
+            .ok_or_else(|| format!("vmlinux BTF has no field {owner}.{name}"))
+    };
+    let sb = parsed.find_struct("super_block")?;
+    let s_magic = field(sb, "super_block", "s_magic")?;
+    let inode = parsed.find_struct("btrfs_inode")?;
+    let vfs_inode = field(inode, "btrfs_inode", "vfs_inode")?;
+    let root = field(inode, "btrfs_inode", "root")?;
+    let btrfs_root = parsed.find_struct("btrfs_root")?;
+    let root_key = field(btrfs_root, "btrfs_root", "root_key")?;
+    let key_type = parsed.resolve_modifiers(root_key.type_id)?;
+    let objectid = field(key_type, "btrfs_key", "objectid")?;
+    Ok(BtrfsOffsets {
+        s_magic: s_magic.byte_off as u64,
+        vfs_inode: vfs_inode.byte_off as u64,
+        root: root.byte_off as u64,
+        root_id: (root_key.byte_off + objectid.byte_off) as u64,
+    })
+}
+
 fn parse_btf(data: &[u8]) -> Result<ParsedBtf<'_>, String> {
     if data.len() < 24 {
         return Err("vmlinux BTF is truncated. Refusing to attach".to_string());

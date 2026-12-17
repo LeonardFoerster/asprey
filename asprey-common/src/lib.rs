@@ -163,6 +163,24 @@ pub struct Counters {
     pub dropped: u64,
     pub map_full: u64,
     pub walk_cap: u64,
+    /// A tracked syscall whose path or address could not be copied. No
+    /// event was written for it. The LSM decision does not use that copy.
+    pub path_fault: u64,
+}
+
+/// Directory name stealth hides, and the only parents it is hidden under.
+/// A checkout named `asprey` elsewhere stays visible to a tracked agent.
+pub const STEALTH_DIR_NAME: &[u8] = b"asprey";
+pub const STEALTH_DIR_PARENTS: [&[u8]; 2] = [b"etc", b"log"];
+/// The one stealth file, hidden only under its parent.
+pub const STEALTH_PRELOAD_NAME: &[u8] = b"ld.so.preload";
+pub const STEALTH_PRELOAD_PARENT: &[u8] = b"etc";
+
+/// The name-and-parent table the probe follows. The `/proc/<pid>` arm is
+/// runtime state and is not part of it.
+pub fn stealth_hides(name: &[u8], parent: &[u8]) -> bool {
+    (name == STEALTH_DIR_NAME && STEALTH_DIR_PARENTS.contains(&parent))
+        || (name == STEALTH_PRELOAD_NAME && parent == STEALTH_PRELOAD_PARENT)
 }
 
 /// Runtime stealth configuration shared with the eBPF `lsm_open` hook.
@@ -173,17 +191,27 @@ pub struct StealthConfig {
     pub pid_ascii: [u8; 16],
     /// Length of `pid_ascii` excluding the trailing NUL (0 when unset).
     pub pid_len: u8,
-    pub _pad: [u8; 7],
+    pub _pad: [u8; 3],
+    /// `s_dev` of `/proc`, as `major << 20 | minor`.
+    pub proc_dev: u32,
 }
 
-/// Inode identity key `(s_dev, i_ino)` for `INODE_RULES`.
+/// Inode identity key `(s_dev, subvolume, i_ino)` for `INODE_RULES`.
+///
+/// Every btrfs subvolume shares the superblock's `s_dev` and numbers its
+/// inodes from the same start, so the subvolume ID is part of the identity.
+/// `subvol` is 0 off btrfs, and on a kernel where it cannot be read.
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct InodeKey {
     pub dev: u32,
     pub _pad: u32,
     pub ino: u64,
+    pub subvol: u64,
 }
+
+/// `statfs` and `super_block.s_magic` value for btrfs.
+pub const BTRFS_SUPER_MAGIC: u64 = 0x9123_683E;
 
 pub const MAX_DENY_INODES: u32 = 1024;
 
@@ -194,10 +222,10 @@ const _: () = assert!(core::mem::offset_of!(Event, target) == 56);
 const _: () = assert!(core::mem::size_of::<TrackedProc>() == 24);
 const _: () = assert!(core::mem::align_of::<TrackedProc>() == 8);
 const _: () = assert!(core::mem::offset_of!(TrackedProc, degraded) == 16);
-const _: () = assert!(core::mem::size_of::<Counters>() == 32);
+const _: () = assert!(core::mem::size_of::<Counters>() == 40);
 const _: () = assert!(core::mem::size_of::<StealthConfig>() == 24);
 const _: () = assert!(core::mem::size_of::<[u8; DENY_KEY_LEN]>() == 32);
-const _: () = assert!(core::mem::size_of::<InodeKey>() == 16);
+const _: () = assert!(core::mem::size_of::<InodeKey>() == 24);
 const _: () = assert!(core::mem::align_of::<InodeKey>() == 8);
 const _: () = assert!(MAX_DENY_COMPONENTS == 64);
 

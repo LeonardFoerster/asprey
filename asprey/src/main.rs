@@ -25,8 +25,8 @@ use asprey_core::{
     EnforceAction, EnforceGate, FlagSet, INTEREST_NOISE, InstallEntry, Policy, PolicySource,
     ProcSnapshot, ProcTree, ReconcilePlan, RuleAction, SeedEdit, Selector, Severity, StatusCursor,
     StatusEvent, StatusTracker, TrackedSeed, TreeUpdate, agent_presence, agents_to_json,
-    alerts_include_medium, apply_agent_file, counter_advanced, deny_names, enabled_agent_ids,
-    enforce_gate, enforcement_action, env_prefix_deny_enabled, event_from_bytes,
+    alerts_include_medium, apply_agent_file, counter_advanced, deny_names, deny_rules_from_policy,
+    enabled_agent_ids, enforce_gate, enforcement_action, env_prefix_deny_enabled, event_from_bytes,
     format_denied_line, format_detection_line, format_enforced_fallback_line, format_enforced_line,
     format_identity_line, gnu_build_id, include_known_agents, install_boot_file, installed_agents,
     interpret, known_agent_ids, list_briefs_for, load_boot_config, merge_installed,
@@ -261,7 +261,7 @@ fn main() -> anyhow::Result<()> {
     };
     let from_example = boot.as_ref().is_some_and(|loaded| loaded.from_example);
     let file = boot.map(|loaded| loaded.config);
-    let run = resolve(file, flags).map_err(anyhow::Error::msg)?;
+    let mut run = resolve(file, flags).map_err(anyhow::Error::msg)?;
     let mut selector = Selector {
         pids: run.pids.clone(),
         names: run.names.clone(),
@@ -326,6 +326,18 @@ fn main() -> anyhow::Result<()> {
         // the other lists stay. An `actions` run keeps the lists: each class
         // matches the policy entry of the same name.
         policy.sensitive_components.clear();
+    }
+    if !from_boot {
+        if run.enforce {
+            run.rules = deny_rules_from_policy(&policy);
+            if run.rules.is_empty() {
+                anyhow::bail!(
+                    "enforce requires a policy that names a component. Refusing to attach"
+                );
+            }
+        } else {
+            log::warn!("prevention=off reason=selector");
+        }
     }
     if from_example {
         log::info!("config source=example");
@@ -398,9 +410,10 @@ fn main() -> anyhow::Result<()> {
     }
     let fill = load::fill_inodes(&mut probe, &report)?;
     log_inode_fill(&fill);
-    let mut last_inodes = (fill.inserted, fill.skipped, fill.dropped);
+    let mut last_inodes = fill_counts(&fill);
     let our_pid = process::id();
     load::set_stealth_pid(&mut probe, our_pid)?;
+    self_check(&mut probe, home.as_deref());
     let mut tree = ProcTree::new();
     let running = Arc::new(AtomicBool::new(true));
     session.attach_running(Arc::clone(&running));
@@ -419,6 +432,8 @@ fn main() -> anyhow::Result<()> {
     let mut metrics = Metrics::default();
     let mut last_map_full = 0u64;
     let mut last_walk_cap = 0u64;
+    let mut last_lost = (0u64, 0u64);
+    let mut next_lost_report = Instant::now();
     let mut tracker = (status.is_some() || !session.is_frame()).then(|| {
         StatusTracker::new(
             Duration::from_millis(status_idle_ms),
@@ -445,6 +460,11 @@ fn main() -> anyhow::Result<()> {
             path_rules,
             fill.inserted,
         )
+    );
+    log::info!(
+        "optional_probes attached={} missing={}",
+        probe_list(&probe.optional_attached),
+        probe_list(&probe.optional_missing)
     );
     log::info!("attached; watching for agent activity");
     if tree.is_empty() {
@@ -525,6 +545,7 @@ fn main() -> anyhow::Result<()> {
                                         event.tid,
                                         event.ppid,
                                         &flat(&observation.comm),
+                                        event.ts_ns,
                                     )
                                 );
                                 true
@@ -539,6 +560,7 @@ fn main() -> anyhow::Result<()> {
                                         event.tid,
                                         event.ppid,
                                         &flat(&observation.comm),
+                                        event.ts_ns,
                                     )
                                 );
                                 false
@@ -554,6 +576,7 @@ fn main() -> anyhow::Result<()> {
                                 event.tid,
                                 event.ppid,
                                 &flat(&observation.comm),
+                                event.ts_ns,
                             )
                         );
                         true
@@ -628,6 +651,7 @@ fn main() -> anyhow::Result<()> {
                             event.pid,
                             event.ppid,
                             &flat(&observation.comm),
+                            event.ts_ns,
                         )
                     );
                 }
@@ -658,6 +682,17 @@ fn main() -> anyhow::Result<()> {
             Ok(counters) => {
                 if counter_advanced(last_map_full, counters.map_full) {
                     log::error!("map_full count={}", counters.map_full);
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.degrade(Instant::now(), format!("map_full={}", counters.map_full));
+                    }
+                    touch_status(
+                        &mut tracker,
+                        &mut status_refresh,
+                        status.as_deref(),
+                        &mut ui_status_cursor,
+                        &session,
+                        true,
+                    );
                     anyhow::bail!("map_full");
                 }
                 if counter_advanced(last_walk_cap, counters.walk_cap) {
@@ -665,13 +700,31 @@ fn main() -> anyhow::Result<()> {
                     last_walk_cap = counters.walk_cap;
                 }
                 last_map_full = counters.map_full;
+                // At most once a second. Counts only: a path that failed to
+                // copy is still a secret.
+                if (counter_advanced(last_lost.0, counters.dropped)
+                    || counter_advanced(last_lost.1, counters.path_fault))
+                    && Instant::now() >= next_lost_report
+                {
+                    let detail = format!(
+                        "dropped={} path_fault={}",
+                        counters.dropped, counters.path_fault
+                    );
+                    log::warn!("degraded {detail}");
+                    if let Some(tracker) = tracker.as_mut() {
+                        tracker.degrade(Instant::now(), detail);
+                    }
+                    last_lost = (counters.dropped, counters.path_fault);
+                    next_lost_report = Instant::now() + Duration::from_secs(1);
+                }
             }
             Err(err) => log::warn!("stats read failed: {err}"),
         }
 
         if Instant::now() >= next_discover {
             sync_targets(&mut probe, &mut tree, proc_root, &selector, our_pid)?;
-            // New inode of a replaced file. Do not delete the old key.
+            // Before the refresh, which forgets the paths of removed keys.
+            report_inode_denials(&mut probe, run.log_file.as_deref());
             refresh_inode_pins(
                 &mut probe,
                 home.as_deref(),
@@ -726,6 +779,7 @@ fn main() -> anyhow::Result<()> {
     // Counters and `detaching` print on the primary screen. The sheen
     // thread is joined before that restore.
     session.restore_screen(true);
+    report_inode_denials(&mut probe, run.log_file.as_deref());
     print_stats(&probe, &tree, &metrics);
     log::info!("detaching");
     Ok(())
@@ -811,6 +865,7 @@ fn prepare_pin_report(
 ) -> asprey_core::PinReport {
     let candidates = plan_pin_candidates(
         home,
+        &operator_homes(),
         deny_names,
         &policy.sensitive_suffixes,
         &policy.sensitive_component_paths,
@@ -821,14 +876,138 @@ fn prepare_pin_report(
     select_pins(&expanded, &present_refs)
 }
 
+/// The directories directly under `/home`. Listed again on every refresh.
+/// A home somewhere else is not pinned.
+fn operator_homes() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/home") else {
+        return Vec::new();
+    };
+    let mut homes: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter_map(|entry| entry.path().to_str().map(str::to_string))
+        .collect();
+    homes.sort();
+    homes
+}
+
 fn log_inode_fill(fill: &load::InodeFill) {
     log::info!(
-        "inodes inserted={} skipped={} dropped={} sha256={}",
+        "inodes inserted={} skipped={} dropped={} removed={} sha256={}",
         fill.inserted,
         fill.skipped,
         fill.dropped,
+        fill.removed,
         fill.sha256
     );
+    if fill.ambiguous > 0 {
+        log::warn!(
+            "btrfs subvolume ID unavailable for {} inode pins. Each can also refuse an unrelated file, including a home directory, with the same inode number in another subvolume",
+            fill.ambiguous
+        );
+    }
+}
+
+/// A change in any of these logs the fill and runs the self-check again.
+fn fill_counts(fill: &load::InodeFill) -> (usize, usize, usize, usize) {
+    (fill.inserted, fill.skipped, fill.dropped, fill.removed)
+}
+
+/// Where the pinned paths of refusals go. The journal gets the key alone,
+/// because a tracked agent may be able to read it.
+const INODE_DENIALS_PATH: &str = "/var/log/asprey/inode-denials.log";
+
+/// Log each inode rule that refused something since the last call. The path
+/// is written next to `log_file`, or to [`INODE_DENIALS_PATH`], mode `0600`.
+fn report_inode_denials(probe: &mut Probe, log_file: Option<&Path>) {
+    let denials = match load::inode_denials(probe) {
+        Ok(denials) => denials,
+        Err(err) => {
+            log::warn!("inode denial read failed: {err}");
+            return;
+        }
+    };
+    if denials.is_empty() {
+        return;
+    }
+    let path = log_file.map_or_else(
+        || PathBuf::from(INODE_DENIALS_PATH),
+        |log| log.with_file_name("inode-denials.log"),
+    );
+    let mut file = open_private_event_log(&path)
+        .map_err(|err| log::warn!("inode denial paths not written: {err}"))
+        .ok();
+    for (key, count, pinned) in denials {
+        let line = format!(
+            "inode_deny dev={}:{} subvol={} ino={} count={count}",
+            key.dev >> 20,
+            key.dev & 0xf_ffff,
+            key.subvol,
+            key.ino
+        );
+        log::warn!("{line}");
+        if let Some(file) = file.as_mut()
+            && let Err(err) = writeln!(file, "{line} pin={pinned:?}")
+        {
+            log::warn!("inode denial paths not written: {err}");
+        }
+    }
+}
+
+/// Run the hooks against a tracked thread: `/` and the homes must be found,
+/// and every pinned inode must be refused by its inode rule. Reports, and
+/// does not stop the daemon.
+fn self_check(probe: &mut Probe, home: Option<&str>) {
+    if !probe.hooks_attached() {
+        return;
+    }
+    let mut open = vec!["/".to_string(), "/root".to_string()];
+    open.extend(home.map(str::to_string));
+    open.extend(operator_homes());
+    open.sort();
+    open.dedup();
+    open.retain(|path| std::fs::metadata(path).is_ok());
+    match load::probe_as_tracked(probe, &open) {
+        Ok(results) => {
+            for (path, err) in open.iter().zip(results) {
+                if let Some(err) = err {
+                    log::error!(
+                        "self-check FAILED: a tracked process cannot look up {path}: {err}"
+                    );
+                }
+            }
+        }
+        Err(err) => log::error!("self-check did not run: {err}"),
+    }
+
+    let pinned: Vec<(asprey_common::InodeKey, String)> = probe
+        .pinned
+        .iter()
+        .map(|(key, path)| (*key, path.clone()))
+        .collect();
+    let paths: Vec<String> = pinned.iter().map(|(_, path)| path.clone()).collect();
+    let hit = load::probe_as_tracked(probe, &paths).and_then(|_| load::inode_denials(probe));
+    match hit {
+        Ok(hit) => {
+            let missed = pinned
+                .iter()
+                .filter(|(key, _)| !hit.iter().any(|(other, _, _)| other == key))
+                .count();
+            if missed > 0 {
+                log::error!(
+                    "self-check FAILED: {missed} of {} inode rules did not match their pinned path",
+                    pinned.len()
+                );
+            } else {
+                log::info!(
+                    "self-check ok lookups={} inode_rules={}",
+                    open.len(),
+                    pinned.len()
+                );
+            }
+        }
+        Err(err) => log::error!("self-check did not run: {err}"),
+    }
 }
 
 fn refresh_inode_pins(
@@ -836,7 +1015,7 @@ fn refresh_inode_pins(
     home: Option<&str>,
     deny_names: &[String],
     policy: &Policy,
-    last: &mut (usize, usize, usize),
+    last: &mut (usize, usize, usize, usize),
 ) {
     let report = prepare_pin_report(home, deny_names, policy);
     if report.missing_required {
@@ -844,10 +1023,11 @@ fn refresh_inode_pins(
     }
     match load::fill_inodes(probe, &report) {
         Ok(fill) => {
-            let counts = (fill.inserted, fill.skipped, fill.dropped);
+            let counts = fill_counts(&fill);
             if counts != *last {
                 log_inode_fill(&fill);
                 *last = counts;
+                self_check(probe, home);
             }
         }
         Err(_) => log::error!("inode insert failed"),
@@ -1015,7 +1195,7 @@ struct Metrics {
 fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
     match sum_counters(&probe.stats) {
         Ok(counters) => log::info!(
-            "events_received={} events_logged={} events_suppressed={} events_malformed={} alerts_high={} alerts_medium={} events_enforced={} tracked_tasks={} tree_nodes={} tree_alive={} emitted={} dropped={} map_full={} walk_cap={}",
+            "events_received={} events_logged={} events_suppressed={} events_malformed={} alerts_high={} alerts_medium={} events_enforced={} tracked_tasks={} tree_nodes={} tree_alive={} emitted={} dropped={} map_full={} walk_cap={} path_fault={}",
             metrics.received,
             metrics.logged,
             metrics.suppressed,
@@ -1029,7 +1209,8 @@ fn print_stats(probe: &Probe, tree: &ProcTree, metrics: &Metrics) {
             counters.emitted,
             counters.dropped,
             counters.map_full,
-            counters.walk_cap
+            counters.walk_cap,
+            counters.path_fault
         ),
         Err(err) => log::warn!("stats read failed: {err}"),
     }
@@ -1130,6 +1311,14 @@ fn install_entries() -> Vec<InstallEntry> {
 fn log_installed_agents() {
     for agent in installed_agents(&install_entries()) {
         log::info!("agent installed id={} path={}", agent.id, flat(&agent.path));
+    }
+}
+
+fn probe_list(names: &[&str]) -> String {
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(",")
     }
 }
 

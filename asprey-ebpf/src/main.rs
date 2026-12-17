@@ -20,13 +20,14 @@
 #![cfg_attr(target_arch = "bpf", feature(asm_experimental_arch))]
 
 use asprey_common::{
-    BINPRM_FILE_OFF, Counters, DENTRY_INODE_OFF, DENTRY_NAME_OFF, DENTRY_PARENT_OFF, DENY_KEY_LEN,
-    Event, FILE_F_INODE_OFF, FILE_F_PATH_OFF, FORK_CHILD_PID_OFF, INODE_I_INO_OFF,
-    INODE_I_MODE_OFF, INODE_I_SB_OFF, InodeKey, KIND_CONNECT, KIND_EXEC, KIND_EXIT, KIND_FORK,
-    KIND_OPEN, MAX_DENY_COMPONENTS, MAX_DENY_INODES, MAX_TRACKED, MOUNT_MNT_OFF,
-    MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF, PATH_DENTRY_OFF, PATH_MNT_OFF, QSTR_NAME_OFF,
-    RING_BUF_BYTES, SB_S_DEV_OFF, SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF, TASK_TGID_OFF,
-    TrackedProc, VFSMOUNT_ROOT_OFF, membership_denies,
+    BINPRM_FILE_OFF, BTRFS_SUPER_MAGIC, Counters, DENTRY_INODE_OFF, DENTRY_NAME_OFF,
+    DENTRY_PARENT_OFF, DENY_KEY_LEN, Event, FILE_F_INODE_OFF, FILE_F_PATH_OFF, FORK_CHILD_PID_OFF,
+    INODE_I_INO_OFF, INODE_I_MODE_OFF, INODE_I_SB_OFF, InodeKey, KIND_CONNECT, KIND_EXEC,
+    KIND_EXIT, KIND_FORK, KIND_OPEN, MAX_DENY_COMPONENTS, MAX_DENY_INODES, MAX_TRACKED,
+    MOUNT_MNT_OFF, MOUNT_MOUNTPOINT_OFF, MOUNT_PARENT_OFF, PATH_DENTRY_OFF, PATH_MNT_OFF,
+    QSTR_NAME_OFF, RING_BUF_BYTES, SB_S_DEV_OFF, STEALTH_DIR_PARENTS, STEALTH_PRELOAD_PARENT,
+    SYSCALL_ARGS_OFF, StealthConfig, TASK_PID_OFF, TASK_TGID_OFF, TrackedProc, VFSMOUNT_ROOT_OFF,
+    membership_denies,
 };
 use aya_ebpf::cty::c_void;
 use aya_ebpf::helpers::{
@@ -35,7 +36,7 @@ use aya_ebpf::helpers::{
     bpf_probe_read_user, bpf_probe_read_user_str_bytes,
 };
 use aya_ebpf::macros::{lsm, map, tracepoint};
-use aya_ebpf::maps::{Array, HashMap, PerCpuArray, RingBuf};
+use aya_ebpf::maps::{Array, HashMap, PerCpuArray, PerCpuHashMap, RingBuf};
 use aya_ebpf::programs::{LsmContext, TracePointContext};
 
 const ARG0: usize = SYSCALL_ARGS_OFF;
@@ -62,7 +63,24 @@ static PATH_RULES: HashMap<[u8; DENY_KEY_LEN], u8> =
 #[map]
 static PREFIX_ON: Array<u8> = Array::with_max_entries(1, 0);
 
-/// Inode `(s_dev, i_ino)` rules so `open_by_handle_at` and bind mounts
+/// Offsets for the btrfs subvolume ID, from vmlinux BTF. The loader sets
+/// them before the object is loaded. `BTRFS_VFS_INODE_OFF == 0` means they
+/// were not found, and every key then carries subvolume 0.
+#[unsafe(no_mangle)]
+static SB_S_MAGIC_OFF: u64 = 0;
+#[unsafe(no_mangle)]
+static BTRFS_VFS_INODE_OFF: u64 = 0;
+#[unsafe(no_mangle)]
+static BTRFS_ROOT_OFF: u64 = 0;
+#[unsafe(no_mangle)]
+static BTRFS_ROOT_ID_OFF: u64 = 0;
+
+/// Refused lookups per inode rule. Userspace names the pinned path.
+#[map]
+static INODE_HITS: PerCpuHashMap<InodeKey, u64> =
+    PerCpuHashMap::with_max_entries(MAX_DENY_INODES, 0);
+
+/// Inode `(s_dev, subvolume, i_ino)` rules so `open_by_handle_at` and bind mounts
 /// cannot bypass component rules.
 #[map]
 static INODE_RULES: HashMap<InodeKey, u8> = HashMap::with_max_entries(MAX_DENY_INODES, 0);
@@ -99,6 +117,7 @@ fn bump(which: Stat) {
             Stat::Dropped => counters.dropped = counters.dropped.wrapping_add(1),
             Stat::MapFull => counters.map_full = counters.map_full.wrapping_add(1),
             Stat::WalkCap => counters.walk_cap = counters.walk_cap.wrapping_add(1),
+            Stat::PathFault => counters.path_fault = counters.path_fault.wrapping_add(1),
         }
     }
 }
@@ -108,6 +127,7 @@ enum Stat {
     Dropped,
     MapFull,
     WalkCap,
+    PathFault,
 }
 
 #[inline(always)]
@@ -182,6 +202,7 @@ fn emit_path(
     prepare(&mut event, info, kind);
     event.flags = flags;
     if !read_user_path(&ctx, path_off, &mut event.target) {
+        bump(Stat::PathFault);
         return 0;
     }
     emit(&event);
@@ -338,6 +359,7 @@ pub fn tp_connect(ctx: TracePointContext) -> u32 {
         return 0;
     }
     let Ok(family) = (unsafe { bpf_probe_read_user::<u16>(ptr as *const u16) }) else {
+        bump(Stat::PathFault);
         return 0;
     };
 
@@ -434,7 +456,8 @@ fn neg_errno(low32: u64) -> i32 {
     bits as i32
 }
 
-/// `-ENOENT` (`-2`).
+/// `-ENOENT` (`-2`). The only errno a tracked caller gets from Asprey, so
+/// the errno does not tell it which rule or which hook refused the call.
 #[inline(always)]
 fn enoent() -> i32 {
     neg_errno(0xffff_fffe)
@@ -445,18 +468,6 @@ fn finish_walk(code: u8) -> i32 {
         bump(Stat::WalkCap);
     }
     if code == WALK_ALLOW { 0 } else { enoent() }
-}
-
-/// `-EPERM` (`-1`).
-#[inline(always)]
-fn eperm() -> i32 {
-    neg_errno(0xffff_ffff)
-}
-
-/// `-EACCES` (`-13`).
-#[inline(always)]
-fn eacces() -> i32 {
-    neg_errno(0xffff_fff3)
 }
 
 const S_IFMT: u16 = 0o170000;
@@ -489,9 +500,56 @@ fn inode_denied(inode: *const u8) -> bool {
     let Ok(dev) = (unsafe { bpf_probe_read_kernel::<u32>(sb.add(SB_S_DEV_OFF).cast()) }) else {
         return false;
     };
-    let key = InodeKey { dev, _pad: 0, ino };
+    let Some(subvol) = btrfs_subvol(inode, sb) else {
+        return false;
+    };
+    let key = InodeKey {
+        dev,
+        _pad: 0,
+        ino,
+        subvol,
+    };
     let value = unsafe { INODE_RULES.get(&key).copied() };
-    value == Some(1)
+    if value != Some(1) {
+        return false;
+    }
+    count_hit(&key);
+    true
+}
+
+/// `btrfs_inode.root->root_key.objectid`, which is what `statx` reports as
+/// `stx_subvol`. 0 off btrfs. `None` when a read fails.
+#[inline(always)]
+fn btrfs_subvol(inode: *const u8, sb: *const u8) -> Option<u64> {
+    // Volatile: the loader rewrites these after the object is compiled.
+    let (magic_off, vfs_off, root_off, id_off) = unsafe {
+        (
+            core::ptr::read_volatile(&SB_S_MAGIC_OFF) as usize,
+            core::ptr::read_volatile(&BTRFS_VFS_INODE_OFF) as usize,
+            core::ptr::read_volatile(&BTRFS_ROOT_OFF) as usize,
+            core::ptr::read_volatile(&BTRFS_ROOT_ID_OFF) as usize,
+        )
+    };
+    if vfs_off == 0 {
+        return Some(0);
+    }
+    let magic = unsafe { bpf_probe_read_kernel::<u64>(sb.wrapping_add(magic_off).cast()) }.ok()?;
+    if magic != BTRFS_SUPER_MAGIC {
+        return Some(0);
+    }
+    let btrfs_inode = inode.wrapping_sub(vfs_off);
+    let root = read_ptr(btrfs_inode, root_off)?;
+    unsafe { bpf_probe_read_kernel::<u64>(root.wrapping_add(id_off).cast()) }.ok()
+}
+
+#[inline(always)]
+fn count_hit(key: &InodeKey) {
+    if let Some(count) = INODE_HITS.get_ptr_mut(key) {
+        unsafe { *count = (*count).wrapping_add(1) };
+    } else {
+        // A full map loses the count, never the refusal.
+        let _ = INODE_HITS.insert(key, &1, 0);
+    }
 }
 
 #[lsm(hook = "file_open")]
@@ -503,7 +561,7 @@ pub fn lsm_open(ctx: LsmContext) -> i32 {
     let file: *const u8 = ctx.arg(0);
     if let Some(inode) = read_ptr(file, FILE_F_INODE_OFF) {
         if inode_is_block_dev(inode) {
-            return eacces();
+            return enoent();
         }
         if inode_denied(inode) {
             return enoent();
@@ -573,19 +631,19 @@ pub fn lsm_ptrace(ctx: LsmContext) -> i32 {
         return 0;
     }
     let Ok(tid) = (unsafe { bpf_probe_read_kernel::<u32>(child.add(TASK_PID_OFF).cast()) }) else {
-        return eperm();
+        return enoent();
     };
     if unsafe { PROC_STATE.get(&tid) }.is_some() {
         return 0;
     }
     let Ok(tgid) = (unsafe { bpf_probe_read_kernel::<u32>(child.add(TASK_TGID_OFF).cast()) })
     else {
-        return eperm();
+        return enoent();
     };
     if tid != tgid && unsafe { PROC_STATE.get(&tgid) }.is_some() {
         return 0;
     }
-    eperm()
+    enoent()
 }
 
 fn file_denied(file: *const u8) -> u8 {
@@ -701,7 +759,8 @@ fn is_stealth_dentry(dentry: *const u8, buf: &[u8; DENY_KEY_LEN + 1], len: usize
     {
         if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
             if parent != dentry
-                && (dentry_name_is(parent, b"etc") || dentry_name_is(parent, b"log"))
+                && (dentry_name_is(parent, STEALTH_DIR_PARENTS[0])
+                    || dentry_name_is(parent, STEALTH_DIR_PARENTS[1]))
             {
                 return true;
             }
@@ -709,29 +768,37 @@ fn is_stealth_dentry(dentry: *const u8, buf: &[u8; DENY_KEY_LEN + 1], len: usize
     }
     if len == 13 && buf[..13] == *b"ld.so.preload" {
         if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
-            if parent != dentry && dentry_name_is(parent, b"etc") {
+            if parent != dentry && dentry_name_is(parent, STEALTH_PRELOAD_PARENT) {
                 return true;
             }
         }
     }
-    let matched_pid = STEALTH_CFG
+    let matched = STEALTH_CFG
         .get(0)
-        .is_some_and(|cfg| matches_stealth_pid(cfg, buf, len))
-        || STEALTH_CFG
-            .get(1)
-            .is_some_and(|cfg| matches_stealth_pid(cfg, buf, len));
-    if matched_pid {
-        if let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) {
-            if parent != dentry && dentry_name_is(parent, b"proc") {
-                if let Some(gp) = read_ptr(parent, DENTRY_PARENT_OFF) {
-                    if gp == parent {
-                        return true;
-                    }
-                }
-            }
-        }
+        .filter(|cfg| matches_stealth_pid(cfg, buf, len))
+        .or_else(|| {
+            STEALTH_CFG
+                .get(1)
+                .filter(|cfg| matches_stealth_pid(cfg, buf, len))
+        });
+    let Some(cfg) = matched else {
+        return false;
+    };
+    // A direct child of the root of the `/proc` filesystem.
+    let Some(parent) = read_ptr(dentry, DENTRY_PARENT_OFF) else {
+        return false;
+    };
+    if parent == dentry || read_ptr(parent, DENTRY_PARENT_OFF) != Some(parent) {
+        return false;
     }
-    false
+    let Some(inode) = read_ptr(parent, DENTRY_INODE_OFF) else {
+        return false;
+    };
+    let Some(sb) = read_ptr(inode, INODE_I_SB_OFF) else {
+        return false;
+    };
+    let dev = unsafe { bpf_probe_read_kernel::<u32>(sb.add(SB_S_DEV_OFF).cast()) };
+    dev == Ok(cfg.proc_dev)
 }
 
 #[inline(always)]

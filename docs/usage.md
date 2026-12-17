@@ -24,7 +24,7 @@ With no selector flag, Asprey reads `/etc/asprey/config.yml`. A missing file use
 | `--status-ms <N>` | `200` | During a burst, how often a watching detail may be redrawn, in milliseconds. Values below 50 are raised to 50. With `--status`, the ring poll is `min(effective N, 200)` instead of 200. |
 | `--status-idle-ms <N>` | `2000` | Quiet time before the line returns to idle. Values below 200 are raised to 200. |
 | `--status-hold-ms <N>` | `5000` | How long an alert or blocked reason stays on the status line, and how long a deny, a kill, or an alert stays on an agent card. Values below 200 are raised to 200. The card uses this duration even when `--status` is off. |
-| `--enforce` | off on a flag-only run | Log `enforce=on`. A `kill` rule sends `SIGKILL`. A built-in `sensitive_path` stays an alert. `deny` is only available when the boot file was read. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
+| `--enforce` | off on a flag-only run | Log `enforce=on`. With a selector flag it requires `--policy`, whose `sensitive_components` become `deny` rules, and refuses to attach without it. On a boot-file run a `kill` action signals with or without this flag, and a built-in `sensitive_path` stays an alert. Metadata connects and medium alerts stay alerts. If the signal cannot be sent, stderr logs `enforced fallback=alert-only` and `--status` shows `ALERT`. See [Enforcement](#enforcement). |
 
 Passing none of `--pid`, `--name`, `--cgroup`, and `--auto` reads `/etc/asprey/config.yml` before `/dev/tty` is opened. A missing file uses the example and later logs `config source=example`. An unreadable file exits with `read /etc/asprey/config.yml: …` and `Refusing to attach`. An invalid file exits with `parse /etc/asprey/config.yml: …` and `Refusing to attach`. Neither of those attaches. `--status` with no controlling terminal exits with `open /dev/tty: …; --status needs a controlling terminal` and does not attach.
 
@@ -169,7 +169,7 @@ actions:
 
 With `actions`, the component and basename lists stay in `policy:` (or in `Policy::builtin()` when `policy:` is omitted). A `deny` class loads those names into `DENY_COMP`. A basename is an exact dentry name, so the hook also denies a directory of that name. A name that contains `/`, is empty, is `.` or `..`, is longer than 31 bytes, is duplicated inside its list, or pushes the map past 64 entries refuses to attach. Startup logs `action class=… action=…` for each class instead of `rule path=…`. The `denied` line's `rule=` is the winning class. A stricter `files` entry clears `rule=`, because the file path is not a class name. Equal deny rank keeps the class, so an open of `/home/a/.ssh/id_ed25519` stays `rule=sensitive_components`.
 
-`files` is a second list. Each entry is `path` and `action`. `action` is `log`, `kill`, or `deny`. `deny` is valid when `path` has no `/` and is at most 31 bytes, because that name is a `DENY_COMP` key. A path that contains `/` stays `log` or `kill` and matches that syscall string exactly. A path with no `/` matches the final component, compared whole. The kernel hook matches a deny name on any dentry in the walk, so a directory of that name, and a file opened inside it, returns `EPERM`. Userspace still matches only the final component, so that nested open can return `EPERM` without a `files` hit on the denied line. `..` in a longer path is matched as text. Empty, `.`, `..`, a duplicate path, a deny name longer than 31 bytes, and a 257th entry refuse to attach. The list cap is 256. The map cap is 64 names, shared with component and basename denies, and a name already stored is kept once. Omitted or empty matches nothing. Startup logs `file path=… action=…` after the class lines. A selector flag leaves this list empty. The shipped file denies `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `kubeconfig`, and `service-account.json`. `credentials`, `credentials.json`, `secrets.json`, and `.envrc` are `deny` through the basename class, exact `PATH_RULES` keys, and a directory of that name is denied too. `/etc/shadow`, `/etc/sudoers`, and `.config/gh` are `log` on the class. The inode pin fails those opens. `SIGKILL` is not that control. `kill` is not used for files.
+`files` is a second list. Each entry is `path` and `action`. `action` is `log`, `kill`, or `deny`. `deny` is valid when `path` has no `/` and is at most 31 bytes, because that name is a `DENY_COMP` key. A path that contains `/` stays `log` or `kill` and matches that syscall string exactly. A path with no `/` matches the final component, compared whole. The kernel hook matches a deny name on any dentry in the walk, so a directory of that name, and a file opened inside it, returns `ENOENT`. Userspace still matches only the final component, so that nested open can return `ENOENT` without a `files` hit on the denied line. `..` in a longer path is matched as text. Empty, `.`, `..`, a duplicate path, a deny name longer than 31 bytes, and a 257th entry refuse to attach. The list cap is 256. The map cap is 64 names, shared with component and basename denies, and a name already stored is kept once. Omitted or empty matches nothing. Startup logs `file path=… action=…` after the class lines. A selector flag leaves this list empty. The shipped file denies `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `kubeconfig`, and `service-account.json`. `credentials`, `credentials.json`, `secrets.json`, and `.envrc` are `deny` through the basename class, exact `PATH_RULES` keys, and a directory of that name is denied too. `/etc/shadow`, `/etc/sudoers`, and `.config/gh` are `log` on the class. The inode pin fails those opens. `SIGKILL` is not that control. `kill` is not used for files.
 
 `/etc/asprey/agents.json` is who a boot run with `auto: true` follows. A missing file is filled from the compiled catalog binaries found on `PATH` and `$HOME/.local/bin`, then written. A later install of one of those binaries appends a row. Rows already in the file, including `enabled: false` and an id the operator added, are left as written. An invalid file refuses to attach. A write failure is logged and the in-memory list is used. `--auto` on the command line does not open this file.
 
@@ -194,11 +194,17 @@ An explicit flag overrides that one setting from the file. Bool flags can only f
 sudo ./scripts/install.sh
 ```
 
+### Restarts are a gap
+
+Asprey is session-scoped. The programs are held by the daemon and are not pinned, so while no daemon is running nothing is denied. That is the case after `systemctl stop`, during `systemctl restart`, between a crash or a `map_full` exit and the `Restart=on-failure` start, and before the unit starts at boot. Agent processes that were running through a gap are picked up by the next `/proc` scan, and a descriptor they opened in the gap stays open.
+
+For an upgrade, `scripts/install.sh` covers the gap. When the service is running it first starts the new build as the transient unit `asprey-bridge`, waits for its `attached` line, then restarts the service and stops the bridge. A build that does not attach leaves the old service and the old boot file in place. A plain `systemctl restart` does none of this. Run the script from a shell Asprey does not track.
+
 The script parses `configs/config.yml` before it writes. A file that does not parse is left unwritten, and the script exits before it replaces `/usr/bin/asprey` and before `systemctl restart`. `/etc/asprey` is mode `0700`. `/etc/asprey/config.yml` is mode `0600`, set with `fchmod` on the open descriptor, including when that inode already existed.
 
-Edit `/etc/asprey` from an untracked shell. A tracked process receives `ENOENT` from the stealth hook on that directory.
+Edit `/etc/asprey`, and run `scripts/install.sh`, from an untracked shell. A tracked process receives `ENOENT` from the stealth hook on that directory.
 
-`systemctl status asprey` and `journalctl -u asprey` should show `enforce=on` and `auto agents=` followed by the enabled ids in `/etc/asprey/agents.json`, in file order. A missing file is seeded from catalog binaries found on `PATH` and `$HOME/.local/bin`. After a restart the journal has one identity line immediately before `attached; watching for agent activity`:
+`systemctl status asprey` and `journalctl -u asprey` should show `enforce=on` and `auto agents=` followed by the enabled ids in `/etc/asprey/agents.json`, in file order. A missing file is seeded from catalog binaries found on `PATH` and `$HOME/.local/bin`. After a restart the journal has one identity line just before `attached; watching for agent activity`:
 
 ```
 identity build_id=<40 hex digits or unknown> git=<describe> boot_sha256=<64 hex digits or none> path_rules=<n> inode_rules=<n>
@@ -206,9 +212,11 @@ identity build_id=<40 hex digits or unknown> git=<describe> boot_sha256=<64 hex 
 
 That line is stderr only. It is not a JSON field, and it does not include a path. `build_id` is the GNU build id of `/proc/self/exe`. A binary with no such note logs `build_id=unknown` and still attaches. `git` is `git describe --tags --always --dirty`, embedded at build time, with whitespace turned into `_`. A describe that fails embeds `unknown`. `boot_sha256` is the SHA-256 of the boot text that was parsed. A selector-flag run did not parse a file and logs `boot_sha256=none`. A missing `/etc/asprey/config.yml` hashes the compiled example. `path_rules` and `inode_rules` count successful inserts into the deny maps at startup. A later refresh is not copied into that line.
 
-Startup also logs `inodes inserted=<n> skipped=<n> dropped=<n> sha256=<64 hex digits>`. That line has no path. `sha256` is the selected pin list, paths joined by newlines. The same line is logged again on a later discover scan only when `inserted`, `skipped`, or `dropped` changes. The map is not cleared. A replaced file's previous inode stays pinned until restart. The cap is 1,024. Explicit paths are kept ahead of one level of directory children.
+Startup also logs `inodes inserted=<n> skipped=<n> dropped=<n> removed=<n> sha256=<64 hex digits>`. That line has no path. `sha256` is the selected pin list, paths joined by newlines. The same line is logged again on a later discover scan only when `inserted`, `skipped`, or `dropped` changes. The map is not cleared. A replaced file's previous inode stays pinned until restart. The cap is 1,024. Explicit paths are kept ahead of one level of directory children.
 
-When `HOME` is set and `.ssh` is a deny name, `HOME/.ssh` must exist or the process refuses to attach: `required deny inode was not pinned. Refusing to attach`. Create that directory, or remove `.ssh` from `sensitive_components`, before expecting the unit to start. A missing `/etc/shadow` is a skip, not a refused attach. On a later scan a missing required path logs `inode pin required path missing` and the process stays up. An insert error on that scan logs `inode insert failed` and the process stays up. Neither line contains a path.
+After it, `self-check ok lookups=<n> inode_rules=<n>` or `self-check FAILED: …` reports whether `/`, the homes, and the pinned inodes behave for a tracked process. A refusal by an inode rule logs `inode_deny dev=<maj:min> subvol=<id> ino=<n> count=<n>`; the pinned path is in `inode-denials.log`. See [Inode cache](events-and-detection.md#inode-cache).
+
+The pins cover `HOME` and every directory directly under `/home`, because the unit runs with `HOME=/root` and the operator's credentials are elsewhere. A home outside `/home` is not pinned. A pin is keyed by the filesystem's device number and the inode number. btrfs repeats inode numbers across subvolumes, so a tracked process can also get `ENOENT` on an unrelated file that shares a number with a pinned one. When `HOME` is set and `.ssh` is a deny name, `HOME/.ssh` must exist or the process refuses to attach: `required deny inode was not pinned. Refusing to attach`. Create that directory, or remove `.ssh` from `sensitive_components`, before expecting the unit to start. A missing `/etc/shadow` is a skip, not a refused attach. On a later scan a missing required path logs `inode pin required path missing` and the process stays up. An insert error on that scan logs `inode insert failed` and the process stays up. Neither line contains a path.
 
 ## Examples
 
@@ -260,7 +268,7 @@ The terminal shows one row, replaced in place. With no recent agent activity:
 asprey  IDLE      no recent activity
 ```
 
-After an ordinary exec, then after a sensitive open, and after `--enforce` kills that open:
+After an ordinary exec, then after a sensitive open, and after `--enforce --policy` denies that open:
 
 ```
 asprey  WATCHING  exec git
@@ -310,26 +318,27 @@ JSON is `"v": 3`. `enforced` is `""`, `kill`, or `skipped`. An empty string mean
 
 A boot file may list `rules` or `actions`. A `rules` entry is `path` and `action`. `path` is one whole component, at most 31 bytes, with no slash. `action` is `deny`, `kill`, or `log`. `deny` beats `kill`, and `kill` beats `log`. Unknown keys, an unknown action, a duplicate path, an empty path, `.`, `..`, a slash, or a name longer than 31 bytes refuse to attach. The list holds at most 64 entries. The shipped file omits `rules` and sets `actions`: `sensitive_components` is `deny` for `.ssh`, `.aws`, `.gnupg`, `.netrc`, `.kube`, `.docker`, `.azure`, `.password-store`, and `.secrets`. `sensitive_component_prefixes` and `sensitive_basenames` are `deny`. Every other class is `log`. `kill` is not used for files. Its `files` list denies `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`, `.npmrc`, `.pypirc`, `.git-credentials`, `.htpasswd`, `kubeconfig`, and `service-account.json`. `credentials`, `secrets.json`, and the other basenames are exact `PATH_RULES` keys. A directory of that name is denied too. `.env` and `.env.local` are denied in the kernel when this file is the run. `.envrc` is denied because it is a basename, not because it is the prefix. `/etc/shadow`, `/etc/sudoers`, and `.config/gh` are `log` on the class. The inode pin fails those opens. `SIGKILL` is not that control. `unexpected_exec`, `metadata_endpoint`, and `unusual_connect` stay `log`. Case-sensitive names miss `SSH` and `.Env`. The userspace matcher does not canonicalize. The dentry walk is the kernel object. `kill` remains legal on a custom `rules` entry and on a `files` path. The shipped file does not use it. `SIGKILL` does not fail the syscall that already entered, and it ends stealth for that process.
 
-`deny` returns `EPERM` from `lsm_file_open`, `lsm_bprm_check`, or `lsm_sk_connect` when the task is in `TRACKED` and a dentry name or a unix path component is in `DENY_COMP`. The process stays up. The ring record was already emitted at `sys_enter`. The daemon logs `denied action=deny errno=ENOENT` with `rule=` set to the winning component, or to the winning class on an `actions` run, then pid, tid, ppid, and comm. A stricter `files` deny omits `rule=`. The path, the ancestor chain, and the root cwd are not on that line, the `enforced` line, or the `detection` line. `target` and `ancestors` stay on the JSON line. `cwd` is not a JSON field. The operator reads the path from the event file as root. It does not call `terminate_group`. `events_enforced` does not increase. With `--status`, the row is `BLOCKED`. A kernel whose `/sys/kernel/security/lsm` has no `bpf`, or a deny program that fails to load, refuses to attach. A file whose rules are only `kill` and `log` does not require BPF LSM. A flag-only run never denies. `scripts/smoke.sh` is a flag run.
+`deny` returns `ENOENT` from `lsm_file_open`, `lsm_bprm_check`, or `lsm_sk_connect` when the task is in `TRACKED` and a dentry name or a unix path component is in `DENY_COMP`. The process stays up. The ring record was already emitted at `sys_enter`. The daemon logs `denied action=deny errno=ENOENT` with `rule=` set to the winning component, or to the winning class on an `actions` run, then pid, tid, ppid, comm, and `ts_ns`. `ts_ns` is the probe's monotonic stamp and is on the `denied`, `enforced`, and `detection` lines. Sort on it, because the wall clock the logger prints can step. A stricter `files` deny omits `rule=`. The path, the ancestor chain, and the root cwd are not on that line, the `enforced` line, or the `detection` line. `target` and `ancestors` stay on the JSON line. `cwd` is not a JSON field. The operator reads the path from the event file as root. It does not call `terminate_group`. `events_enforced` does not increase. With `--status`, the row is `BLOCKED`. A kernel whose `/sys/kernel/security/lsm` has no `bpf`, or a deny program that fails to load, refuses to attach. A file whose rules are only `kill` and `log` does not require BPF LSM. A selector-flag run denies only with `--enforce --policy`. Without `--enforce` it logs `prevention=off reason=selector` at warn. `scripts/smoke.sh` is such a run and checks for that line.
 
 `kill` and `log` do not fail the syscall. The decision runs in the daemon after `interpret`.
 
 ### How to enable it
 
 ```bash
-sudo ./target/release/asprey --pid <agent-pid> --log-file /tmp/asprey.json --status --enforce
+sudo ./target/release/asprey --pid <agent-pid> --log-file /tmp/asprey.json --status \
+  --enforce --policy policies/default.json
 ```
 
-Startup always logs one info line. With the flag it is `enforce=on`. Without it, it is `enforce=off`. That line is written after the policy line and before the tracefs check, so a later attach failure still printed it. With `--status`, the `status tty` line sits between those two. Nothing about enforcement is loaded into the kernel. There is no second policy file. `enforce=on` does not by itself send a signal.
+Startup always logs one info line. With the flag it is `enforce=on`. Without it, it is `enforce=off`. That line is written after the policy line and before the tracefs check, so a later attach failure still printed it. With `--status`, the `status tty` line sits between those two. The policy's `sensitive_components` are loaded into `PATH_RULES` as `deny`, and each one is logged as a `rule path=… action=deny` line. `--enforce` without `--policy`, or with a policy that names no component, refuses to attach. `enforce=on` does not send a signal.
 
 ### What the first version terminates
 
-The daemon calls `kill(pid, SIGKILL)` on the thread-group id in the event (`pid`, not `tid`) when the resolved action is `kill`. The whole thread group is signaled. The shipped `actions` file does not use `kill`. `sensitive_suffixes` and `sensitive_component_paths` are `log`, so an open of `/etc/shadow`, `/etc/sudoers`, or `.config/gh` is not a signal. The inode pin fails those opens. `SIGKILL` is not that control. A component, basename, or `.env` prefix `deny` does not signal. `.env` and `.env.local` are denied in the kernel when this file is the run. `.envrc` is denied because it is a basename. `credentials` and `secrets.json` are exact `PATH_RULES` keys. `unexpected_exec`, `metadata_endpoint`, and `unusual_connect` stay `log`. A file that uses `rules` instead signals only for a rule whose action is `kill`. A slash-free `files` deny on that file still returns `EPERM`. `kill` remains legal on a custom `rules` entry and on a `files` path. `SIGKILL` does not fail the syscall that already entered, and it ends stealth for that process.
+The daemon calls `kill(pid, SIGKILL)` on the thread-group id in the event (`pid`, not `tid`) when the resolved action is `kill`. The whole thread group is signaled. The shipped `actions` file does not use `kill`. `sensitive_suffixes` and `sensitive_component_paths` are `log`, so an open of `/etc/shadow`, `/etc/sudoers`, or `.config/gh` is not a signal. The inode pin fails those opens. `SIGKILL` is not that control. A component, basename, or `.env` prefix `deny` does not signal. `.env` and `.env.local` are denied in the kernel when this file is the run. `.envrc` is denied because it is a basename. `credentials` and `secrets.json` are exact `PATH_RULES` keys. `unexpected_exec`, `metadata_endpoint`, and `unusual_connect` stay `log`. A file that uses `rules` instead signals only for a rule whose action is `kill`. A slash-free `files` deny on that file still returns `ENOENT`. `kill` remains legal on a custom `rules` entry and on a `files` path. `SIGKILL` does not fail the syscall that already entered, and it ends stealth for that process.
 
 | Event on the shipped file | Terminated |
 | --- | --- |
-| `open`, `exec`, or unix `connect` of a denied component, such as `.ssh` | no, the call returns `EPERM` |
-| `open` of `id_ed25519`, `kubeconfig`, or another shipped key filename | no, the call returns `EPERM` |
+| `open`, `exec`, or unix `connect` of a denied component, such as `.ssh` | no, the call returns `ENOENT` |
+| `open` of `id_ed25519`, `kubeconfig`, or another shipped key filename | no, the call returns `ENOENT` |
 | `open` of `credentials`, `secrets.json`, or `.env.local` | no, the call is denied |
 | `open` of `/etc/shadow`, `/etc/sudoers.d/90-cloud`, or `.config/gh/hosts.yml` | no, the class is `log` |
 | `metadata_endpoint`, `unexpected_exec`, or `unusual_connect` | no |
@@ -340,7 +349,7 @@ The path lists are the same ones `Policy::alerts` already uses. `--policy` repla
 On success, stderr gets a warn line:
 
 ```
-enforced action=kill signal=KILL pid=… tid=… ppid=… comm=…
+enforced action=kill signal=KILL pid=… tid=… ppid=… comm=… ts_ns=…
 ```
 
 `events_enforced` on the counter line counts those `SIGKILL` successes. A `deny` is not counted. With `--status`, a `deny` or a successful kill becomes `BLOCKED` for `--status-hold-ms` and outranks `ALERT`. The detail is `blocked access to …` for an open, `blocked exec of …` for an exec, `blocked connect to …` for a unix connect, or `blocked sensitive path` when the target is empty. `HOME` is shortened the same way as an alert. Another successful kill replaces that text and restarts the hold. A later alert that was not a kill does not replace it until the block hold ends. After the hold, the row follows the usual idle and alert rules. The blocked event itself does not also arm `ALERT`.
@@ -350,7 +359,7 @@ enforced action=kill signal=KILL pid=… tid=… ppid=… comm=…
 Each event is decided on its own. A failed kill does not clear `--enforce`. The detection is still logged. With `--status`, that event is `ALERT`, not `BLOCKED`. Stderr gets a warn line. `flat` turns spaces in the reason into `_`:
 
 ```
-enforced fallback=alert-only reason=… pid=… tid=… ppid=… comm=…
+enforced fallback=alert-only reason=… pid=… tid=… ppid=… comm=… ts_ns=…
 ```
 
 The daemon skips the signal in these cases. A missing `TRACKED` key and any other map error return before `enforce_gate`. A stored starttime of 0 is skipped by the gate after the protected-pid and daemon checks:
@@ -398,19 +407,16 @@ open("/tmp/asprey-enforce/ready", "w").write(str(os.getpid()))
 while not os.path.exists("/tmp/asprey-enforce/go"):
     time.sleep(0.02)
 os.open("/tmp/asprey-enforce/tree/.ssh/config", os.O_RDONLY)
-time.sleep(30)
 PY
 while [[ ! -s /tmp/asprey-enforce/ready ]]; do sleep 0.02; done
 pid=$(cat /tmp/asprey-enforce/ready)
-sudo ./target/release/asprey --pid "$pid" --enforce --status \
-  --log-file /tmp/asprey-enforce.json --stats-ms 0
+sudo ./target/release/asprey --pid "$pid" --enforce --policy policies/default.json \
+  --status --log-file /tmp/asprey-enforce.json --stats-ms 0
 ```
 
-From another shell, `touch /tmp/asprey-enforce/go`. Expect the python process to die. Stderr should contain `enforced action=kill signal=KILL` and a `detection` line whose `alerts` include `sensitive_path`. The JSON line is an `open` with that alert. `enforced` is `kill` when the signal is sent, `skipped` when it is not, and `""` when the action was not `kill`. The status row should show `BLOCKED` and `blocked access to`. Stop the daemon with Ctrl-C.
+From another shell, `touch /tmp/asprey-enforce/go`. Expect python to fail with `FileNotFoundError`. Stderr should contain `denied action=deny errno=ENOENT` and a `detection` line whose `alerts` include `sensitive_path`. The status row should show `BLOCKED`. Stop the daemon with Ctrl-C.
 
-Repeat without `--enforce`. The process should still be alive after the open, the stderr should have `detection` and no `enforced` line, and `--status` should show `ALERT` rather than `BLOCKED`.
-
-Two negative checks with `--enforce` attached: `open("/etc/hostname")` and an exec of `/bin/echo` should leave the process alive and should not log `enforced`. A metadata connect is also not killed. It sends a real packet, so skip it unless that address is acceptable on the machine.
+Repeat without `--enforce`. The open should succeed, stderr should have `prevention=off reason=selector` and no `denied` line, and `--status` should show `ALERT`.
 
 Remove `/tmp/asprey-enforce` when you are done.
 
@@ -527,14 +533,14 @@ The frame does not add a search box, a second input loop, or a status phase of i
   │                                        │
   │  process   agy                         │
   │  path      ~/work/test/ssh.txt         │
-  │  result    EPERM                       │
+  │  result    ENOENT                      │
   │  ids       pid 10                      │
   ╰────────────────────────────────────────╯
   ────────────────────────────────────────────
   ❯ watch    ✔ clear    ✘ deny    ⚠ warn
 ```
 
-Each card is one selector root that still has a live task. Two roots with the same comm show the pid on the name. The count is live descendants. A dead root with a live child stays. The second line holds a deny (`EPERM`), a successful kill (`KILL`), or an alert for `--status-hold-ms` (the floor is 200 ms, and the usual value is 5 seconds). That hold uses a strict less-than, the same comparison as the status row. A deny or a kill stays up until the hold ends, and a later alert does not replace it. A later deny or kill replaces the text and restarts the hold. After the hold, the line is the latest exec. An agent with neither shows `quiet`. An ordinary open does not move the line. The `❯` sits on the agent whose line last changed, and the detail under the cards is that agent: process, path, result, and pid. A path under `HOME` is shortened with `~/`. When more cards than rows fit, a deny, a kill, or an alert is drawn first, then the agents that most recently ran a command. An empty tree says `no agent tracked`. Empty rows fill the rest of the panel so the footer sits on the last line. Every event is still in the JSON stream and the operations log. The bar under the wordmark is the only animation. It moves while `--status` is watching, alert, or blocked, and while a newer terminal row is not the quiet `attached` line. Idle, and that quiet line alone, leave the ramp still. The tick is 80 ms and repaints that one line. It does not change the ring poll.
+Each card is one selector root that still has a live task. Two roots with the same comm show the pid on the name. The count is live descendants. A dead root with a live child stays. The second line holds a deny (`ENOENT`), a successful kill (`KILL`), or an alert for `--status-hold-ms` (the floor is 200 ms, and the usual value is 5 seconds). That hold uses a strict less-than, the same comparison as the status row. A deny or a kill stays up until the hold ends, and a later alert does not replace it. A later deny or kill replaces the text and restarts the hold. After the hold, the line is the latest exec. An agent with neither shows `quiet`. An ordinary open does not move the line. The `❯` sits on the agent whose line last changed, and the detail under the cards is that agent: process, path, result, and pid. A path under `HOME` is shortened with `~/`. When more cards than rows fit, a deny, a kill, or an alert is drawn first, then the agents that most recently ran a command. An empty tree says `no agent tracked`. Empty rows fill the rest of the panel so the footer sits on the last line. Every event is still in the JSON stream and the operations log. The bar under the wordmark is the only animation. It moves while `--status` is watching, alert, or blocked, and while a newer terminal row is not the quiet `attached` line. Idle, and that quiet line alone, leave the ramp still. The tick is 80 ms and repaints that one line. It does not change the ring poll.
 
 Color follows stderr, `RUST_LOG_STYLE`, and `NO_COLOR`. A pipe is plain. Truecolor (`COLORTERM=truecolor` or `24bit`) draws the lavender ramp. A terminal without it gets the same layout in the 16-color green, yellow, and red already used for tones, with dim borders. JSON `"v"` is 3. Smoke redirects stderr, so it does not show this frame.
 
@@ -619,17 +625,18 @@ policy components=… basenames=… exec_names=… metadata_addrs=… unusual_po
 status tty idle_ms=2000 hold_ms=5000 refresh_ms=200
 enforce=off
 identity build_id=… git=… boot_sha256=… path_rules=… inode_rules=…
+optional_probes attached=… missing=…
 attached; watching for agent activity
 ```
 
-`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `on` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key. Those lines come before the identity line, and the identity line comes immediately before `attached`. The identity fields are in the service section above. The line is stderr only and is not a JSON field. A selector-flag run logs `boot_sha256=none`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A `deny` logs `denied action=deny errno=ENOENT` at warn, before the `detection` line, and does not increment `events_enforced`. That line, the `enforced` line, and the `detection` line omit `target`, `ancestors`, and `cwd`. Those path fields stay on the JSON object (`target` and `ancestors`). A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged. Each boot-file rule logs `rule path=… action=…` after the `enforce` line and before the tracefs check. On a boot-file run the policy line's `components` count is 0, because that list was cleared and the rules are the component source.
+`emit_mode` is `default`, `all`, or `alerts-only`. The policy line does not include prefix, suffix, or component-path counts. With `--status`, the `status tty` line is logged after the policy line and before `enforce`. Its numbers are the flag values after the floors in the flags table. `enforce` is `off`, or `on` when `--enforce` is set. The `enforce` line is always before the tracefs check. The `status tty` line, when it is logged, is too. The first scan logs `tree track` for each new key. Those lines come before the identity line, and the identity line comes before `attached`, followed only by `optional_probes attached=… missing=…`, which names the two best-effort tracepoints (`tp_open_legacy`, `tp_open_handle`). The identity fields are in the service section above. The line is stderr only and is not a JSON field. A selector-flag run logs `boot_sha256=none`. If the tree is empty, a warning says `no process matched the selector yet; rescanning` after `attached` and before the first status paint. A `deny` logs `denied action=deny errno=ENOENT` at warn, before the `detection` line, and does not increment `events_enforced`. That line, the `enforced` line, and the `detection` line omit `target`, `ancestors`, and `cwd`. Those path fields stay on the JSON object (`target` and `ancestors`). A successful kill logs `enforced action=kill signal=KILL` at warn, before the `detection` line. A kill that cannot be sent logs `enforced fallback=alert-only reason=…` and the detection line is unchanged. Each boot-file rule logs `rule path=… action=…` after the `enforce` line and before the tracefs check. On a boot-file run the policy line's `components` count is 0, because that list was cleared and the rules are the component source.
 
 ### Counters
 
 Every `--stats-ms` interval, and once on a clean exit, stderr gets one info line:
 
 ```
-events_received=… events_logged=… events_suppressed=… events_malformed=… alerts_high=… alerts_medium=… events_enforced=… tracked_tasks=… tree_nodes=… tree_alive=… emitted=… dropped=… map_full=… walk_cap=…
+events_received=… events_logged=… events_suppressed=… events_malformed=… alerts_high=… alerts_medium=… events_enforced=… tracked_tasks=… tree_nodes=… tree_alive=… emitted=… dropped=… map_full=… walk_cap=… path_fault=…
 ```
 
 | Field | Meaning |
@@ -647,6 +654,9 @@ events_received=… events_logged=… events_suppressed=… events_malformed=…
 | `dropped` | Failed ring writes, summed across CPUs |
 | `map_full` | Failed `TRACKED` inserts on fork, summed across CPUs. An increase logs `map_full count=N` at error and the process exits non-zero. That line has no path, comm, or pid |
 | `walk_cap` | Tracked opens denied because the dentry walk reached 40 steps, summed across CPUs. An increase logs `walk_cap count=N` at error and the process stays up. That line has no path, comm, or pid |
+| `path_fault` | Tracked syscalls whose path or address could not be copied, so no event was written. The LSM may still have denied the call |
+
+When `dropped` or `path_fault` increases, stderr logs `degraded dropped=N path_fault=N` at warn, at most once a second, and `--status` shows `ALERT` with that text for the hold. A `map_full` increase shows `map_full=N` there before the process exits. These lines carry counts only.
 
 A failed stats read is `stats read failed: …` at warn, and the loop continues. `--stats-ms 0` skips the periodic line only. After each ring drain, and before the next `/proc` scan, the daemon reads the summed counters again. That read is not the periodic line. An increase in `map_full` logs `map_full count=N` at error and the process exits non-zero. An increase in `walk_cap` logs `walk_cap count=N` at error and the process stays up. Neither of those lines has a path, a comm, or a pid. A failed read on that check logs `stats read failed: …` at warn, keeps the previous counts, and does not exit.
 

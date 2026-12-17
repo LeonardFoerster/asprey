@@ -297,6 +297,14 @@ fn example_config() -> FileConfig {
 
 pub fn resolve(file: Option<FileConfig>, flags: FlagSet) -> Result<ResolvedRun, String> {
     if flags.selector_present {
+        // The boot file and its actions are skipped here, so `--enforce`
+        // alone would log `enforce=on` over an empty rule list.
+        if flags.enforce && flags.policy_path.is_none() {
+            return Err(
+                "enforce requires a policy source: a selector flag skips the boot file, so add --policy. Refusing to attach"
+                    .to_string(),
+            );
+        }
         return finish(false, flags_only(flags));
     }
     let file = file.unwrap_or_else(example_config);

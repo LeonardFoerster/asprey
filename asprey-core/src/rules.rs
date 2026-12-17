@@ -364,6 +364,19 @@ pub fn deny_names(
     Ok(names)
 }
 
+/// Component rules for a selector run that passed `--enforce --policy`. The
+/// policy's components are the only names that run can deny.
+pub fn deny_rules_from_policy(policy: &Policy) -> Vec<ComponentRule> {
+    policy
+        .sensitive_components
+        .iter()
+        .map(|path| ComponentRule {
+            path: path.clone(),
+            action: RuleAction::Deny,
+        })
+        .collect()
+}
+
 /// `DENY_COMP` names for an `actions` run.
 ///
 /// A `deny` component and a `deny` basename are both exact dentry names.

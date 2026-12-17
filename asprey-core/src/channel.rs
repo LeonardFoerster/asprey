@@ -58,14 +58,25 @@ fn fchmod(file: &File, mode: u32, what: &Path) -> Result<(), String> {
         .map_err(|err: Error| format!("fchmod {}: {err}", what.display()))
 }
 
-pub fn format_denied_line(rule_suffix: &str, pid: u32, tid: u32, ppid: u32, comm: &str) -> String {
+// `ts_ns` is the probe's monotonic stamp. Sort on it: the wall clock the
+// logger prints can step. It is last so a reader can still match the verb.
+pub fn format_denied_line(
+    rule_suffix: &str,
+    pid: u32,
+    tid: u32,
+    ppid: u32,
+    comm: &str,
+    ts_ns: u64,
+) -> String {
     format!(
-        "denied action=deny errno=ENOENT{rule_suffix} pid={pid} tid={tid} ppid={ppid} comm={comm}"
+        "denied action=deny errno=ENOENT{rule_suffix} pid={pid} tid={tid} ppid={ppid} comm={comm} ts_ns={ts_ns}"
     )
 }
 
-pub fn format_enforced_line(pid: u32, tid: u32, ppid: u32, comm: &str) -> String {
-    format!("enforced action=kill signal=KILL pid={pid} tid={tid} ppid={ppid} comm={comm}")
+pub fn format_enforced_line(pid: u32, tid: u32, ppid: u32, comm: &str, ts_ns: u64) -> String {
+    format!(
+        "enforced action=kill signal=KILL pid={pid} tid={tid} ppid={ppid} comm={comm} ts_ns={ts_ns}"
+    )
 }
 
 pub fn format_enforced_fallback_line(
@@ -74,12 +85,14 @@ pub fn format_enforced_fallback_line(
     tid: u32,
     ppid: u32,
     comm: &str,
+    ts_ns: u64,
 ) -> String {
     format!(
-        "enforced fallback=alert-only reason={reason} pid={pid} tid={tid} ppid={ppid} comm={comm}"
+        "enforced fallback=alert-only reason={reason} pid={pid} tid={tid} ppid={ppid} comm={comm} ts_ns={ts_ns}"
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn format_detection_line(
     severity: &str,
     alerts: &str,
@@ -88,9 +101,10 @@ pub fn format_detection_line(
     pid: u32,
     ppid: u32,
     comm: &str,
+    ts_ns: u64,
 ) -> String {
     format!(
-        "detection severity={severity} alerts={alerts} action={action} access={access} pid={pid} ppid={ppid} comm={comm}"
+        "detection severity={severity} alerts={alerts} action={action} access={access} pid={pid} ppid={ppid} comm={comm} ts_ns={ts_ns}"
     )
 }
 
@@ -177,33 +191,39 @@ mod tests {
             format_enforced_line,
         };
 
-        let denied = format_denied_line(" rule=sensitive_components", 11, 11, 10, "bash");
-        let killed = format_enforced_line(11, 11, 10, "bash");
-        let fallback =
-            format_enforced_fallback_line("refusing_to_signal_a_protected_pid", 11, 11, 10, "bash");
+        let denied = format_denied_line(" rule=sensitive_components", 11, 11, 10, "bash", 7);
+        let killed = format_enforced_line(11, 11, 10, "bash", 7);
+        let fallback = format_enforced_fallback_line(
+            "refusing_to_signal_a_protected_pid",
+            11,
+            11,
+            10,
+            "bash",
+            7,
+        );
         let detection =
-            format_detection_line("high", "sensitive_path", "open", "read", 11, 10, "bash");
-        let bare = format_denied_line("", 11, 11, 10, "bash");
+            format_detection_line("high", "sensitive_path", "open", "read", 11, 10, "bash", 7);
+        let bare = format_denied_line("", 11, 11, 10, "bash", 7);
 
         assert_eq!(
             denied,
-            "denied action=deny errno=ENOENT rule=sensitive_components pid=11 tid=11 ppid=10 comm=bash"
+            "denied action=deny errno=ENOENT rule=sensitive_components pid=11 tid=11 ppid=10 comm=bash ts_ns=7"
         );
         assert_eq!(
             killed,
-            "enforced action=kill signal=KILL pid=11 tid=11 ppid=10 comm=bash"
+            "enforced action=kill signal=KILL pid=11 tid=11 ppid=10 comm=bash ts_ns=7"
         );
         assert_eq!(
             fallback,
-            "enforced fallback=alert-only reason=refusing_to_signal_a_protected_pid pid=11 tid=11 ppid=10 comm=bash"
+            "enforced fallback=alert-only reason=refusing_to_signal_a_protected_pid pid=11 tid=11 ppid=10 comm=bash ts_ns=7"
         );
         assert_eq!(
             detection,
-            "detection severity=high alerts=sensitive_path action=open access=read pid=11 ppid=10 comm=bash"
+            "detection severity=high alerts=sensitive_path action=open access=read pid=11 ppid=10 comm=bash ts_ns=7"
         );
         assert_eq!(
             bare,
-            "denied action=deny errno=ENOENT pid=11 tid=11 ppid=10 comm=bash"
+            "denied action=deny errno=ENOENT pid=11 tid=11 ppid=10 comm=bash ts_ns=7"
         );
         for line in [&denied, &killed, &fallback, &detection, &bare] {
             assert!(!line.contains("target="), "{line}");

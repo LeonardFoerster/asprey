@@ -140,6 +140,14 @@ impl StatusTracker {
         }
     }
 
+    /// The monitor lost something: a dropped record, a failed path copy, or
+    /// a full map. Shown as an alert for the hold. A deny still outranks it.
+    pub fn degrade(&mut self, now: Instant, detail: String) {
+        self.last_event = Some(now);
+        self.alert_detail = detail;
+        self.alert_until = Some(now + self.alert_hold);
+    }
+
     /// Phase and detail at `now`. This is the value a terminal row, a tray
     /// icon, or another agent should display.
     pub fn sample(&self, now: Instant) -> StatusSample {
